@@ -2738,7 +2738,7 @@
       }
     });
 
-    $("#search").addEventListener("input", render);
+    $("#search").addEventListener("input", () => render());
 
     $("#restart-button").onclick = () => {
       const previousOpening = filteredMovies
@@ -3356,6 +3356,6 @@
 })();
 </script>
 
-<script src="./frame-live.js?v=2"></script>
+<script src="./frame-live.js?v=3"></script>
 </body>
 </html>
