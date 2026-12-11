@@ -439,7 +439,9 @@
 
   function createState() {
     const query = view === "explore" ? search.value.trim() : "";
-    const key = JSON.stringify([view, mode, appliedFilters, query]);
+    const key = query
+      ? JSON.stringify([view, "search", query])
+      : JSON.stringify([view, mode, appliedFilters]);
 
     if (states.has(key)) return states.get(key);
 
@@ -568,7 +570,11 @@
           ? "Keep discovering."
           : state.view === "watchlist"
             ? "Your saved films are kept here."
-            : "You’ve reached the end of this selection. Try another mix or broader filters.";
+            : state.query
+              ? state.items.length
+                ? "You’ve reached the end of these search results."
+                : "No movies found. Try the original title or check the spelling."
+              : "You’ve reached the end of this selection. Try another mix or broader filters.";
 
     return `
       <div class="live-end">
@@ -673,20 +679,14 @@
         const incoming = [];
 
         for (const raw of data.results || []) {
-          if (raw.adult || !raw.poster_path) continue;
+          if (raw.adult || (!state.query && !raw.poster_path)) continue;
 
           let movie = register(normalizeMovie(raw));
           if (state.keys.has(movie.id)) continue;
-          if (!localFilter(movie)) continue;
+          if (!state.query && !localFilter(movie)) continue;
 
           if (state.view === "feed") {
             if (isSavedMovie(movie) || wasSeen(movie)) continue;
-          }
-
-          // Search does not support the discovery runtime filter.
-          if (state.query && appliedFilters.runtime !== 999) {
-            movie = await fullMovie(movie);
-            if (!movie.runtime || movie.runtime > appliedFilters.runtime) continue;
           }
 
           // Deduplicate aliases within the current queue.
@@ -1094,7 +1094,7 @@
     else scheduleSeen();
   });
 
-  // The original input listener calls render. Debounce that call here.
+  // The input listener resolves the current renderer when typing.
   const immediateRender = render;
 
   render = function () {
