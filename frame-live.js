@@ -1102,6 +1102,330 @@
   // Keep the full credits out of the watchlist and watched storage.
   const filmExtras = new Map();
   const favoriteActors = new Set(read("favorite-actors", []));
+  // Preserve v8 likes. Store compact snapshots separately from movie data.
+  const actors = new Map(read("actor-cards", []));
+  const actorKey = p => String(p.id || p.name);
+  const personCache = new Map();
+  function storeActors() {
+    write("actor-cards", [...favoriteActors].filter(id => actors.has(id)).map(id => [id,actors.get(id)]));
+  }
+  function noteActor(p, film) {
+    const key = actorKey(p);
+    const old = actors.get(key);
+    const card = {id:p.id, name:p.name || old?.name, profile_path:p.profile_path || old?.profile_path,
+      film:film || old?.film};
+    actors.set(key,card);
+    if (favoriteActors.has(key) && (!old?.name || (!old.profile_path && card.profile_path))) storeActors();
+  }
+
+  const peopleNav = document.createElement("button");
+  peopleNav.className = "nav-button";
+  peopleNav.setAttribute("aria-label","Liked actors");
+  peopleNav.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="7" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></svg><span class="nav-text">Actors</span>';
+  $(".navigation").append(peopleNav);
+  const filmDialog = $("#details-dialog");
+  const contentPane = $("#details-content");
+  const stack = [];
+  const previous = document.createElement("button");
+  previous.className = "close-button actor-back";
+  previous.hidden = true;
+  previous.setAttribute("aria-label","Back");
+  previous.innerHTML = icon("arrow");
+  filmDialog.prepend(previous);
+
+  function pushPage() {
+    stopTrailer();
+    ++detailsVersion;
+    if (filmDialog.open) {
+      stack.push({nodes:[...contentPane.childNodes], top:contentPane.scrollTop,
+        strips:[...contentPane.querySelectorAll(".cast-strip")].map(el=>[el,el.scrollLeft])});
+    }
+    contentPane.replaceChildren();
+    filmDialog.classList.add("film-page");
+    previous.hidden = !stack.length;
+    if (!filmDialog.open) filmDialog.showModal();
+    contentPane.scrollTop = 0;
+  }
+  previous.onclick = () => {
+    if (!stack.length) return;
+    ++detailsVersion;
+    stopTrailer();
+    $(".people")?.dispose?.();
+    const page = stack.pop();
+    contentPane.replaceChildren(...page.nodes);
+    previous.hidden = !stack.length;
+    if ($("#liked-grid")) drawLikes();
+    $(".people")?.resume?.();
+    syncHearts();
+    contentPane.scrollTop = page.top;
+    page.strips.forEach(([el,x]) => el.scrollLeft=x);
+  };
+  filmDialog.addEventListener("cancel", e => {
+    if (stack.length) {e.preventDefault();previous.click();}
+  });
+  filmDialog.addEventListener("close",()=>{ $(".people")?.dispose?.();
+    for(const entry of stack) entry.nodes.forEach(node=>node.dispose?.());
+    stack.length=0;previous.hidden=true; });
+  function syncHearts() {
+    for (const button of contentPane.querySelectorAll("[data-actor]")) {
+      const liked = favoriteActors.has(button.dataset.actor);
+      button.setAttribute("aria-pressed", String(liked));
+      if (button.classList.contains("person-like"))
+        button.innerHTML = icon("heart") + (liked ? "Liked" : "Like actor");
+    }
+  }
+  contentPane.addEventListener("click", event => {
+    const btn = event.target.closest("button");
+    if (!btn) return;
+    const {actor,profile,filmId} = btn.dataset;
+    if (actor) {
+      if (favoriteActors.has(actor)) favoriteActors.delete(actor);
+      else favoriteActors.add(actor);
+      write("favorite-actors", [...favoriteActors]);
+      storeActors();
+      syncHearts();
+      if ($("#liked-grid")) drawLikes();
+    } else if (profile) {
+      showPerson(profile);
+    } else if (filmId) {
+      pushPage();
+      openDetails(-Number(filmId));
+    }
+  });
+  contentPane.addEventListener("error", event => {
+    if (event.target.matches(".people img")) event.target.remove();
+  },true);
+
+  function drawLikes() {
+    const grid = $("#liked-grid");
+    if (!grid) return;
+    grid.innerHTML = [...favoriteActors].reverse().map(key => castTile(actors.get(key) ||
+      {id:key,name:/^\d+$/.test(key) ? "Actor #" + key : key})).join("") ||
+      '<p class="people-empty">Tap the heart on a cast portrait to keep your favorite actors here.</p>';
+  }
+  peopleNav.onclick = async () => {
+    pushPage();
+    contentPane.innerHTML = '<section class="people"><div class="person-inner"><div class="person-label">Your collection</div><h2>Liked actors</h2><div id="liked-grid"></div></div></section>';
+    drawLikes();
+    const missing = [...favoriteActors].filter(k=>/^\d+$/.test(k) && !actors.get(k)?.name);
+    for(let i=0;i<missing.length && $("#liked-grid");i+=30) {
+      try {
+        const rows = await wikiQuery('VALUES ?id { ' + missing.slice(i,i+30).map(k=>'"'+k+'"').join(" ") +
+          ' } ?actor wdt:P4985 ?id; rdfs:label ?name. FILTER(lang(?name)="en") OPTIONAL { ?actor wdt:P18 ?photo }');
+        for (const r of rows) {
+          if (!actors.has(r.id)) actors.set(r.id,{id:r.id,name:r.name,photo:r.photo});
+        }
+        storeActors();
+        drawLikes();
+      } catch { break; }
+    }
+  };
+
+  // Match by TMDB identifier rather than guessing between actors with the same name.
+  async function wikiQuery(pattern) {
+    const query = "SELECT DISTINCT * WHERE { " + pattern + " }";
+    const url = "https://query.wikidata.org/sparql?" + new URLSearchParams({query,format:"json"});
+    const res = await fetch(url,{signal:AbortSignal.timeout(12000)});
+    if (!res.ok) throw Error("Profile unavailable");
+    return (await res.json()).results.bindings.map(row => Object.fromEntries(
+      Object.entries(row).map(([k,v])=>[k,v.value])));
+  }
+  function commons(photo) {
+    return photo?.includes("/Special:FilePath/") ?
+      "https://commons.wikimedia.org/wiki/Special:FilePath/" + photo.split("/Special:FilePath/").pop() + "?width=320" : "";
+  }
+  async function personData(key) {
+    if (!/^\d+$/.test(key)) return {};
+    if (personCache.has(key)) return personCache.get(key);
+    const rows = await wikiQuery(`?person wdt:P4985 "${key}".
+      OPTIONAL { ?person rdfs:label ?name. FILTER(lang(?name)="en") }
+      OPTIONAL { ?person wdt:P569 ?born }
+      OPTIONAL { ?person wdt:P570 ?died }
+      OPTIONAL { ?person wdt:P19/rdfs:label ?place. FILTER(lang(?place)="en") }
+      OPTIONAL { ?page schema:about ?person; schema:isPartOf <https://en.wikipedia.org/>; schema:name ?title }
+      OPTIONAL { ?person wdt:P18 ?photo }`);
+    const data = rows[0] || {};
+    if (data.name) personCache.set(key,data);
+    return data;
+  }
+  async function creditsFor(key) {
+    if (!/^\d+$/.test(key)) return [];
+    const rows = await wikiQuery(`?person wdt:P4985 "${key}".
+      ?work wdt:P161 ?person; wdt:P4947 ?id; rdfs:label ?name.
+      FILTER(lang(?name)="en") OPTIONAL { ?work wikibase:sitelinks ?rank }`);
+    return rows.filter(r=>/^\d+$/.test(r.id)).sort((a,b)=>(+b.rank||0)-(+a.rank||0));
+  }
+  async function biography(title) {
+    const url = "https://en.wikipedia.org/w/api.php?" + new URLSearchParams({
+      origin:"*",format:"json",action:"query",prop:"extracts",explaintext:"1",
+      exintro:"1",redirects:"1",titles:title
+    });
+    const data = await (await fetch(url,{signal:AbortSignal.timeout(9000)})).json();
+    return Object.values(data.query.pages)[0].extract || "";
+  }
+  function personDate(date) {
+    return date ? new Date(date).toLocaleDateString("en-GB",{day:"numeric",month:"long",year:"numeric",timeZone:"UTC"}) : "";
+  }
+  function portrait(p) {
+    return p.profile_path ? "https://image.tmdb.org/t/p/w342"+p.profile_path : commons(p.photo);
+  }
+  function movieFromCredit(movie,role,extras) {
+    return {id:movie.tmdbId,name:movie.title,poster:movie.poster,year:movie.year,role,art:extras?.backdrop};
+  }
+  function localFilms(key) {
+    const list = [];
+    for (const [id,extras] of filmExtras) {
+      const actor = extras.cast.find(p=>actorKey(p)===key);
+      if (actor && bank.has(id)) list.push(movieFromCredit(bank.get(id),actor.character,extras));
+    }
+    if (actors.get(key)?.film) list.push(actors.get(key).film);
+    return list;
+  }
+  function showPerson(key) {
+    pushPage();
+    const p = actors.get(key) || {id:key,name:/^\d+$/.test(key) ? "Actor #"+key : key};
+    const root = document.createElement("section");
+    root.className="people";
+    contentPane.append(root);
+    const find = sel=>root.querySelector(sel);
+    const films = new Map(localFilms(key).filter(f=>f.id).map(f=>[String(f.id),f]));
+    root.innerHTML = `
+      <div class="person-inner">
+        <div class="person-label">Actor</div>
+        <h2>${escapeHTML(p.name)}</h2>
+        <div class="person-hero" hidden></div>
+        <div class="person-intro">
+          <div class="person-portrait"></div>
+          <div class="person-info">
+            <div class="person-facts"></div>
+            <div class="person-bio">Loading profile…</div>
+            <button class="person-like" data-actor="${escapeHTML(key)}"></button>
+          </div>
+        </div>
+        <div class="cast-heading"><h3>Filmography</h3><button class="see-films" hidden>See All</button></div>
+        <div class="person-label film-label">Known for</div>
+        <div class="cast-strip person-films"></div>
+        <p class="person-status">Loading credits…</p>
+        <div class="film-links">${/^\d+$/.test(key) ? '<a target="_blank" rel="noopener" href="https://www.themoviedb.org/person/'+key+'">TMDB profile ↗</a>' : ""}
+          <a target="_blank" rel="noopener" href="https://www.imdb.com/find/?s=nm&q=${encodeURIComponent(p.name)}">IMDb ↗</a>
+        </div>
+      </div>`;
+    syncHearts();
+    function showPortrait() {
+      const url = portrait(p);
+      find(".person-portrait").innerHTML = url ? '<img alt="" src="'+escapeHTML(url)+'">' : icon("feed");
+    }
+    showPortrait();
+    const bio = find(".person-bio");
+    const status = find(".person-status");
+    const strip = find(".person-films");
+    const see = find(".see-films");
+    let expanded = false;
+    const queue = [];
+    let busy = 0;
+    function populate() {
+      while (queue.length && busy < 2 && root.isConnected) {
+        const {f,btn} = queue.shift();
+        if (!btn.isConnected || f.poster) continue;
+        busy++;
+        fullMovie(bank.get(-Number(f.id)) || {tmdbId:Number(f.id)}).then(movie=>{
+          const more = filmExtras.get(movie.id);
+          const actor = more?.cast.find(a=>actorKey(a)===key);
+          Object.assign(f,movieFromCredit(movie,actor?.character,more));
+          if (actor && !p.profile_path) {
+            Object.assign(p,{name:actor.name,profile_path:actor.profile_path,film:f});
+            noteActor(p,f);
+            showPortrait();
+            find("h2").textContent=p.name;
+          }
+          paintFilm(btn,f);
+        }).catch(()=>{}).finally(()=>{busy--;populate();});
+      }
+    }
+    const observer = new IntersectionObserver(items=>{
+      for (const item of items) {
+        if (!item.isIntersecting) continue;
+        const btn = item.target;
+        observer.unobserve(btn);
+        queue.push({btn,f:films.get(btn.dataset.filmId)});
+      }
+      populate();
+    },{rootMargin:"80px"});
+    root.resume = populate;
+    root.dispose = ()=>observer.disconnect();
+    function paintFilm(btn,f) {
+      btn.innerHTML = '<div class="credit-art">' + (f.poster ? '<img alt="" src="'+escapeHTML(f.poster)+'">' : icon("feed")) +
+        '</div><b>'+escapeHTML(f.name)+'</b><span>'+escapeHTML([f.role,f.year].filter(Boolean).join(" · "))+'</span>';
+      const hero=find(".person-hero");
+      if (f.art && hero.hidden) {
+        hero.hidden=false;
+        hero.innerHTML='<img alt="" src="https://image.tmdb.org/t/p/w1280'+escapeHTML(f.art)+'"><span>'+
+          escapeHTML([f.name,f.year].filter(Boolean).join(" · "))+'</span>';
+      }
+    }
+    function drawFilms() {
+      observer.disconnect();
+      queue.length=0;
+      strip.replaceChildren();
+      see.hidden = films.size <= 4;
+      see.textContent = expanded ? "Show Less" : "See All";
+      see.setAttribute("aria-expanded",String(expanded));
+      root.classList.toggle("expanded",expanded);
+      find(".film-label").textContent = expanded ? "Movies · "+films.size : "Known for";
+      for (const f of [...films.values()].slice(0,expanded ? films.size : 12)) {
+        const btn=document.createElement("button");
+        btn.className="cast-tile";
+        btn.dataset.filmId=String(f.id);
+        paintFilm(btn,f);
+        strip.append(btn);
+        if (!f.poster) observer.observe(btn);
+      }
+    }
+    see.onclick=()=>{ expanded=!expanded;drawFilms(); };
+    drawFilms();
+    creditsFor(key).then(rows=>{
+      for (const f of rows) if (!films.has(f.id)) films.set(f.id,f);
+      drawFilms();
+      status.textContent=rows.length ? "Film credits from Wikidata and TMDB" : "Only films found in Frame are shown.";
+    }).catch(()=>{status.textContent="Additional credits unavailable. Try the profile links below.";});
+    personData(key).catch(()=>({})).then(async data=>{
+      if (data.name && !p.name?.startsWith("Actor #")) data.name=p.name;
+      if (data.name) {
+        p.name=data.name;
+        p.photo=data.photo;
+        actors.set(key,p);
+        if (favoriteActors.has(key)) storeActors();
+        find("h2").textContent=p.name;
+        showPortrait();
+      }
+      find(".person-facts").textContent = [data.born && "Born "+personDate(data.born),data.place,
+        data.died && "Died "+personDate(data.died)].filter(Boolean).join(" · ");
+      const title = data.title || p.name;
+      let text="";
+      try {
+        if (!title.startsWith("Actor #")) text = await biography(title);
+        if (!data.title && !/\b(actor|actress|performer|filmmaker|singer)\b/i.test(text.slice(0,450))) text="";
+      } catch {}
+      bio.textContent="";
+      if (text) {
+        const paragraph=document.createElement("p");
+        paragraph.textContent=text;
+        bio.append(paragraph);
+        if (text.length>180) {
+          const toggle=document.createElement("button");
+          toggle.textContent="Read more";
+          toggle.onclick=()=>{toggle.textContent=paragraph.classList.toggle("long") ? "Show less" : "Read more";};
+          bio.append(toggle);
+        } else paragraph.className="long";
+        const source=document.createElement("a");
+        source.href="https://en.wikipedia.org/wiki/"+encodeURIComponent(title);
+        source.target="_blank";source.rel="noopener";
+        source.textContent="Wikipedia ↗";
+        bio.append(source);
+      } else bio.textContent = p.film?.role ? [p.film.role,p.film.name].join(" · ") : "Biography unavailable.";
+    });
+  }
+
   function rememberCredits(data) {
     const {cast = [], crew = []} = data.credits || {};
     filmExtras.set(-Number(data.id), {
@@ -1116,7 +1440,8 @@
     const name = escapeHTML(person.name);
     const initials = escapeHTML(person.name.split(/\s+/).slice(0,2).map(s => s[0]).join(""));
     const photo = person.profile_path ? '<img loading="lazy" decoding="async" alt="" src="https://image.tmdb.org/t/p/w185' +
-      escapeHTML(person.profile_path) + '">' : "";
+      escapeHTML(person.profile_path) + '">' : commons(person.photo) ?
+        '<img loading="lazy" alt="" src="' + escapeHTML(commons(person.photo)) + '">' : "";
     const key = String(person.id || person.name);
     return `<article class="cast-tile">
       <div class="cast-photo"><span aria-hidden="true">${initials}</span>${photo}
@@ -1124,6 +1449,7 @@
           aria-pressed="${favoriteActors.has(key)}">${icon("heart")}</button>
       </div>
       <b>${name}</b><span>${escapeHTML(person.character || "")}</span>
+      <button class="open-person" aria-label="View ${name}" data-profile="${escapeHTML(key)}"></button>
     </article>`;
   }
 
@@ -1144,6 +1470,7 @@
         escapeHTML(writers.join(", ")) + '</div>' : ""}
       ${canExpand ? '<button class="crew-toggle" data-expand aria-expanded="false"></button>' : ""}
       <div class="crew-list"></div>`;
+    for (const p of cast) noteActor(p,movieFromCredit(movie,p.character,extras));
     const strip = section.querySelector(".cast-strip");
     section.addEventListener("error", event => {
       if (event.target.matches(".cast-photo img")) event.target.remove();
@@ -1166,15 +1493,6 @@
     }
     expand(false);
     section.onclick = event => {
-      const heart = event.target.closest("[data-actor]");
-      if (heart) {
-        const key = heart.dataset.actor;
-        if (favoriteActors.has(key)) favoriteActors.delete(key);
-        else favoriteActors.add(key);
-        write("favorite-actors", [...favoriteActors]);
-        section.querySelectorAll("[data-actor]").forEach(b =>
-          b.setAttribute("aria-pressed", String(favoriteActors.has(b.dataset.actor))));
-      }
       if (event.target.closest("[data-expand]")) {
         expand(!section.classList.contains("expanded"));
         section.scrollIntoView({block:"start"});
@@ -2060,9 +2378,9 @@
     #film-cast {scroll-margin-top:calc(68px + env(safe-area-inset-top));border-top:1px solid #272728;padding-top:16px}
     .cast-heading {display:flex;align-items:center;justify-content:space-between}
     .cast-heading h3 {display:flex;align-items:center;gap:10px;margin:0;font:600 22px/1.3 Arial,sans-serif}
-    .cast-heading h3::before {content:"";width:4px;height:25px;border-radius:4px;background:#f5c518}
-    .cast-heading button {padding:10px 0 10px 14px;font:16px Arial,sans-serif;color:#649ff5}
-    #film-cast h4 {font:bold 12px Arial,sans-serif;color:#f5c518;text-transform:uppercase;letter-spacing:1.7px;margin:13px 0 11px}
+    .cast-heading h3::before {content:"";width:4px;height:25px;border-radius:4px;background:#90cea1}
+    .cast-heading button {padding:10px 0 10px 14px;font:16px Arial,sans-serif;color:#90cea1}
+    #film-cast h4 {font:bold 12px Arial,sans-serif;color:#90cea1;text-transform:uppercase;letter-spacing:1.7px;margin:13px 0 11px}
     .cast-strip {display:grid;grid-auto-flow:column;grid-auto-columns:clamp(92px,25vw,140px);
       gap:10px;overflow-x:auto;touch-action:pan-x pan-y;scroll-snap-type:x proximity;
       overscroll-behavior-x:contain;scrollbar-width:thin;margin-bottom:26px}
@@ -2093,6 +2411,46 @@
       .film-actions button {flex-direction:column;border-radius:12px}
     }
 
+    .film-page .actor-back {top:calc(12px + env(safe-area-inset-top));left:16px;right:auto;z-index:3;
+      background:#080808bb;backdrop-filter:blur(16px);border:1px solid #ffffff36}
+    .actor-back svg {transform:rotate(180deg)}
+    .cast-tile {position:relative;cursor:pointer}
+    .open-person {position:absolute;inset:0;width:100%;touch-action:pan-x pan-y}
+    .cast-photo button {z-index:1}
+    .cast-photo button[aria-pressed=true] {color:#90cea1}
+    .cast-photo button[aria-pressed=true] svg {fill:currentColor}
+    .people {padding:calc(76px + env(safe-area-inset-top)) 0 24px}
+    .person-inner {margin:0 var(--edge)}
+    .people h2 {margin:6px 0 20px;font:800 clamp(29px,6vw,46px)/1.1 Manrope,sans-serif;letter-spacing:-.04em}
+    .person-label {font:700 11px Manrope,sans-serif;text-transform:uppercase;letter-spacing:1.6px;color:#90cea1}
+    .person-hero {aspect-ratio:2.2;position:relative;overflow:hidden;border-radius:12px;background:#161616}
+    .person-hero img,.person-portrait img,.credit-art img {width:100%;height:100%;object-fit:cover;position:absolute;inset:0}
+    .person-hero span {position:absolute;inset:auto 0 0;padding:52px 15px 14px;font-size:13px;background:linear-gradient(transparent,#000d)}
+    .person-intro {display:grid;grid-template-columns:clamp(110px,31%,195px) 1fr;gap:clamp(16px,3vw,30px);margin:24px 0;padding-bottom:24px;border-bottom:1px solid #282828}
+    .person-portrait,.credit-art {position:relative;display:grid;place-items:center;aspect-ratio:2/3;align-self:start;overflow:hidden;border-radius:9px;background:linear-gradient(#303030,#181818)}
+    .person-portrait img {object-position:center top}
+    .person-facts {font-weight:600;line-height:1.5;margin-bottom:8px}
+    .person-bio {font-size:14px;line-height:1.55;color:#bbb}
+    .person-bio p {margin:0;white-space:pre-line}
+    .person-bio p:not(.long) {display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden}
+    .person-bio button,.person-bio a {color:#90cea1;font-size:12px;padding:8px 10px 8px 0;text-decoration:none}
+    .person-bio a {color:#aaa}
+    .person-like {display:flex;align-items:center;gap:8px;border-radius:24px;background:#fff;color:#111;font-weight:700;padding:11px 18px;margin-top:12px}
+    .person-like svg {width:18px;height:18px}
+    .person-like[aria-pressed=true] {background:#20332a;color:#a6e2b6}
+    .person-like[aria-pressed=true] svg {fill:currentColor}
+    .film-label {margin:12px 0}
+    .person-films button {padding:0;text-align:left;align-self:start;touch-action:pan-x pan-y}
+    .person-status,.people-empty {color:#aaa;line-height:1.6;grid-column:1/-1}
+    .person-status {font-size:12px}
+    #liked-grid {display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:20px 12px}
+    @media(min-width:651px) {
+      #liked-grid,.people.expanded .cast-strip {grid-template-columns:repeat(auto-fill,minmax(136px,1fr))}
+      .person-bio {font-size:16px}
+    }
+    @media(max-width:650px) {
+      .navigation .nav-button {min-width:0;width:20%;padding:8px 2px}
+    }
     .trailer-sound.quiet {background:#fff;color:#111;border-color:#fff}
     @media(max-width:650px) {
       .trailer-countdown {left:16px;top:calc(105px + env(safe-area-inset-top,0px))}
