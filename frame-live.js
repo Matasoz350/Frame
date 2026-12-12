@@ -333,6 +333,7 @@
       const promise = api("/movie/" + movie.tmdbId)
         .then(data => {
           const updated = register(normalizeMovie(data, true));
+          refreshRuntime(updated);
           if (savedMovies.has(updated.id)) persistSavedRecords();
           return updated;
         })
@@ -648,19 +649,22 @@
     }, 1000);
   }
 
+  function refreshRuntime(movie, failed = false) {
+    const selector = '.movie[data-id="' + movie.id + '"] .runtime';
+    for (const el of feed.querySelectorAll(selector)) {
+      const label = failed ? "Runtime unavailable" : minutesLabel(movie.runtime);
+      if (el.textContent.trim() !== label) el.innerHTML = icon("clock") + label;
+    }
+  }
+
   async function hydrateVisible(id) {
     const movie = bank.get(id);
-    if (!movie || movie.loaded || !movie.tmdbId) return;
-
+    if (!movie?.tmdbId) return;
+    if (movie.loaded) return refreshRuntime(movie);
     try {
-      const updated = await fullMovie(movie);
-
-      feed.querySelectorAll(`.movie[data-id="${id}"] .metadata`)
-        .forEach(element => {
-          element.outerHTML = movieMetadata(updated);
-        });
+      await fullMovie(movie);
     } catch {
-      // Details can be retried when the user opens the movie.
+      refreshRuntime(movie, true);
     }
   }
 
@@ -1524,7 +1528,7 @@
   const AUTO_MS = 5000;
   const HOLD_MS = 550;
   let playback, currentCard, countdown, hold;
-  let soundWanted = read("trailer-sound", true);
+  let soundWanted = true; // Start each visit with sound, respect mute until reload.
   let ignoreRelease = false;
 
   function clearCountdown() {
@@ -1571,7 +1575,8 @@
       button.setAttribute("aria-label", label);
       button.classList.toggle("quiet", muted || !!session.blocked);
       const waves = muted ? "M16 10l5 5m0-5-5 5" : "M16 9a5 5 0 0 1 0 6m3-9a9 9 0 0 1 0 12";
-      button.innerHTML = speaker + '<path d="' + waves + '"/></svg><span>' + label + '</span>';
+      button.innerHTML = speaker + '<path d="' + waves + '"/></svg>';
+      if (session.blocked) button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6 3l15 9-15 9Z"/></svg>';
     }
 
     session.setSound = enabled => {
@@ -1587,7 +1592,6 @@
     button.onclick = () => {
       if (!valid()) return;
       soundWanted = !!session.blocked || session.muted;
-      write("trailer-sound", soundWanted);
       session.blocked = false;
       session.setSound(soundWanted);
       // Some browsers require unMute and playVideo to run inside the same tap.
@@ -1602,26 +1606,39 @@
     }, 500);
   }
 
-  async function playTrailer(movie, host, detail, manual) {
-    stopTrailer();
-    const session = playback = {detail};
-    if (!detail) {
-      session.loading = document.createElement("span");
-      session.loading.className = "trailer-countdown";
-      session.loading.textContent = "Starting trailer…";
-      session.loading.setAttribute("role", "status");
-      host.append(session.loading);
+  async function playTrailer(movie, host, detail, manual, preloadKeys = null) {
+    // Reuse the same iframe on a tap, hold or timer completion.
+    if (!detail && playback?.preparing && playback.host === host) {
+      playback.request(manual);
+      return;
     }
+    if (!preloadKeys) stopTrailer();
+    const session = playback = {detail, host, preparing: !!preloadKeys, manual};
+    session.request = byHand => {
+      clearCountdown();
+      cancelHold();
+      session.preparing = false;
+      session.manual = byHand;
+      if (!detail) {
+        session.loading = document.createElement("span");
+        session.loading.className = "trailer-countdown";
+        session.loading.textContent = "Starting trailer…";
+        session.loading.setAttribute("role", "status");
+        host.append(session.loading);
+      }
+      session.begin?.();
+    };
+    if (!preloadKeys) session.request(manual);
     const valid = () => playback === session && host.isConnected && !document.hidden &&
       (detail ? $("#details-dialog").open : currentCard === host && !$("#details-dialog").open);
     const fail = () => {
       if (!valid()) return;
       stopTrailer();
       if (detail) host.querySelector("button").textContent = "Trailer unavailable · Retry";
-      else if (manual) toast("Trailer unavailable for this film.");
+      else if (session.manual) toast("Trailer unavailable for this film.");
     };
     try {
-      const keys = await trailerKeys(movie);
+      const keys = preloadKeys || await trailerKeys(movie);
       if (!valid()) return;
       if (!keys.length) return fail();
       const YT = await youtube();
@@ -1636,20 +1653,23 @@
       session.player = new YT.Player(mount, {
         host: "https://www.youtube-nocookie.com",
         videoId: keys[0],
-        playerVars: {playsinline: 1, controls: detail ? 1 : 0, iv_load_policy: 3, origin: location.origin},
+        playerVars: {playsinline: 1, controls: detail ? 1 : 0, iv_load_policy: 3, rel: 0, origin: location.origin},
         events: {
           onReady({target}) {
             if (!valid()) return;
-            setupSound(session, host, target, valid);
-            // Some WebViews leave playback unstarted without firing onAutoplayBlocked.
-            session.audioTimeout = setTimeout(() => {
-              if (!valid() || session.muted || session.blocked) return;
-              if ([-1, 2, 5].includes(target.getPlayerState())) {
-                session.setSound(false);
-                target.playVideo();
-              }
-            }, 3000);
-            target.playVideo();
+            session.begin = () => {
+              setupSound(session, host, target, valid);
+              // Some WebViews leave playback unstarted without firing onAutoplayBlocked.
+              session.audioTimeout = setTimeout(() => {
+                if (!valid() || session.muted || session.blocked) return;
+                if ([-1, 2, 5].includes(target.getPlayerState())) {
+                  session.setSound(false);
+                  target.playVideo();
+                }
+              }, 3000);
+              target.playVideo();
+            };
+            if (!session.preparing) session.begin();
           },
           onAutoplayBlocked({target}) {
             if (!valid()) return;
@@ -1677,8 +1697,9 @@
             if (data === 0) stopTrailer();
           },
           onError() {
-            if (valid() && ++index < keys.length) session.player.loadVideoById(keys[index]);
-            else fail();
+            if (!valid() || ++index >= keys.length) return fail();
+            if (session.preparing) session.player.cueVideoById(keys[index]);
+            else session.player.loadVideoById(keys[index]);
           }
         }
       });
@@ -1708,35 +1729,39 @@
         const keys = await trailerKeys(movie);
         if (!valid()) return;
         if (!keys.length) return clearCountdown();
-        // Even a slow metadata lookup should give some advance warning.
-        pending.deadline = Math.max(pending.deadline, performance.now() + 3000);
-        const badge = pending.badge = document.createElement("button");
-        badge.type = "button";
-        badge.className = "trailer-countdown";
-        badge.setAttribute("aria-label", "Play trailer now");
-        badge.innerHTML = '<svg viewBox="0 0 12 14" aria-hidden="true"><path fill="currentColor" d="M1 1L11 7 1 13Z"/></svg><span></span><i></i>';
-        badge.onclick = () => { if (valid()) playTrailer(movie, card, false, true); };
-        card.append(badge);
-        const label = badge.querySelector("span");
-        const line = badge.querySelector("i");
-        line.style.animationDuration = AUTO_MS + "ms";
-        line.style.animationDelay = Math.min(0, pending.deadline - performance.now() - AUTO_MS) + "ms";
-        function tick() {
+        youtube().catch(() => {}); // Warm up the API before the countdown.
+        pending.timer = setTimeout(showCountdown, Math.max(0, pending.deadline - performance.now() - 3000));
+        function showCountdown() {
           if (!valid()) return;
-          const left = pending.deadline - performance.now();
-          if (left <= 0) {
-            if (hold) {
-              pending.timer = setTimeout(tick, 50);
+          pending.deadline = performance.now() + 3000;
+          playTrailer(movie, card, false, false, keys);
+          const badge = pending.badge = document.createElement("button");
+          badge.type = "button";
+          badge.className = "trailer-countdown";
+          badge.setAttribute("aria-label", "Play trailer now");
+          badge.innerHTML = '<svg viewBox="0 0 12 14" aria-hidden="true"><path fill="currentColor" d="M1 1L11 7 1 13Z"/></svg><span></span><i></i>';
+          badge.onclick = () => { if (valid()) playTrailer(movie, card, false, true); };
+          card.append(badge);
+          const label = badge.querySelector("span");
+          const line = badge.querySelector("i");
+          line.style.animationDuration = "3000ms";
+          function tick() {
+            if (!valid()) return;
+            const left = pending.deadline - performance.now();
+            if (left <= 0) {
+              if (hold) {
+                pending.timer = setTimeout(tick, 50);
+                return;
+              }
+              playTrailer(movie, card, false, false);
               return;
             }
-            playTrailer(movie, card, false, false);
-            return;
+            const seconds = Math.ceil(left / 1000);
+            label.textContent = "Trailer in " + seconds + "s";
+            pending.timer = setTimeout(tick, Math.ceil(left - (seconds - 1) * 1000));
           }
-          const seconds = Math.ceil(left / 1000);
-          label.textContent = "Trailer in " + seconds + "s";
-          pending.timer = setTimeout(tick, Math.ceil(left - (seconds - 1) * 1000));
+          tick();
         }
-        tick();
       } catch {
         if (valid()) clearCountdown();
       }
@@ -1758,7 +1783,7 @@
     cancelHold();
     ignoreRelease = false;
     const card = e.target.closest(".movie");
-    if (playback || !card || card !== currentCard || e.target.closest("button,a") ||
+    if ((playback && !playback.preparing) || !card || card !== currentCard || e.target.closest("button,a") ||
         !e.isPrimary || e.button !== 0) return;
     const bounds = card.getBoundingClientRect();
     const ring = document.createElement("span");
@@ -1782,7 +1807,7 @@
   for (const type of ["pointerup", "pointercancel", "blur"]) window.addEventListener(type, cancelHold);
   feed.addEventListener("click", e => {
     if (e.target.closest("button,a") || ignoreRelease) return;
-    if (playback && currentCard?.contains(e.target)) stopTrailer();
+    if (playback && !playback.preparing && currentCard?.contains(e.target)) stopTrailer();
   });
   feed.addEventListener("scroll", syncTrailer, {passive: true});
   new MutationObserver(syncTrailer).observe(feed, {childList: true, attributes: true, attributeFilter: ["hidden"]});
@@ -1824,6 +1849,8 @@
       align-items:center;
       gap:7px;
     }
+    button.trailer-countdown {animation:trailer-appear 420ms ease-out both}
+    span.trailer-countdown {animation:trailer-appear 300ms 350ms ease-out both;pointer-events:none}
     .trailer-countdown svg {width:9px;height:11px}
     .trailer-countdown i {
       position:absolute;
@@ -1867,15 +1894,15 @@
     .feed-player.playing {opacity:1}
     .feed-player iframe {height:min(100%,56.25vw)}
     .detail-player {aspect-ratio:16/9;margin-top:12px}
-    .detail-trailer .trailer-sound {margin:10px auto 0;width:auto;padding:8px 14px}
-    .trailer-sound.quiet {background:#f8f8f8;color:#121212;font-weight:600}
+    .header-button.trailer-sound {
+      width:40px;height:40px;min-height:40px;flex:none;padding:0;border-radius:50%;
+      transition:background .22s,color .22s,transform .18s;
+    }
+    .detail-trailer .trailer-sound {margin:10px auto 0}
+    .trailer-sound.quiet {background:#fff;color:#111;border-color:#fff}
     @media(max-width:650px) {
       .trailer-countdown {left:16px;top:calc(105px + env(safe-area-inset-top,0px))}
-      .header-actions .trailer-sound span {display:none}
-    }
-    @media(min-width:335px) and (max-width:650px) {
-      .header-actions .trailer-sound.quiet {width:auto;padding:8px 12px;gap:6px}
-      .header-actions .trailer-sound.quiet span {display:inline}
+      .header-button.trailer-sound {width:37px;height:37px;min-height:37px}
     }
     @media(prefers-reduced-motion:reduce) {
       .feed-player {transition:none}
