@@ -332,6 +332,7 @@
     if (!detailRequests.has(movie.tmdbId)) {
       const promise = api("/movie/" + movie.tmdbId)
         .then(data => {
+          rememberCredits(data);
           const updated = register(normalizeMovie(data, true));
           refreshRuntime(updated);
           if (savedMovies.has(updated.id)) persistSavedRecords();
@@ -1098,7 +1099,142 @@
     }
   };
 
+  // Keep the full credits out of the watchlist and watched storage.
+  const filmExtras = new Map();
+  const favoriteActors = new Set(read("favorite-actors", []));
+  function rememberCredits(data) {
+    const {cast = [], crew = []} = data.credits || {};
+    filmExtras.set(-Number(data.id), {
+      cast, crew, backdrop: data.backdrop_path,
+      writers: [...new Set(crew.filter(p => p.department === "Writing" ||
+        ["Screenplay","Writer","Story"].includes(p.job)).map(p => p.name))]
+    });
+    if (filmExtras.size > 24) filmExtras.delete(filmExtras.keys().next().value);
+  }
+
+  function castTile(person) {
+    const name = escapeHTML(person.name);
+    const initials = escapeHTML(person.name.split(/\s+/).slice(0,2).map(s => s[0]).join(""));
+    const photo = person.profile_path ? '<img loading="lazy" decoding="async" alt="" src="https://image.tmdb.org/t/p/w185' +
+      escapeHTML(person.profile_path) + '">' : "";
+    const key = String(person.id || person.name);
+    return `<article class="cast-tile">
+      <div class="cast-photo"><span aria-hidden="true">${initials}</span>${photo}
+        <button data-actor="${escapeHTML(key)}" aria-label="Favorite ${name}"
+          aria-pressed="${favoriteActors.has(key)}">${icon("heart")}</button>
+      </div>
+      <b>${name}</b><span>${escapeHTML(person.character || "")}</span>
+    </article>`;
+  }
+
+  function showCast(movie, extras) {
+    const section = $("#film-cast");
+    const cast = extras.cast?.length ? extras.cast : movie.cast.map(name => ({name}));
+    const crew = extras.crew || [];
+    const writers = extras.writers || [];
+    const canExpand = cast.length > 4 || crew.length > 0;
+    section.innerHTML = `
+      <div class="cast-heading"><h3>All Cast</h3>
+        ${canExpand ? '<button data-expand aria-expanded="false">See All</button>' : ""}
+      </div>
+      ${cast.length ? '<h4>Top Cast</h4><div class="cast-strip" tabindex="0" aria-label="Cast"></div>' :
+        '<p>Cast information is unavailable.</p>'}
+      <div class="film-credit"><strong>Director:</strong> ${escapeHTML(movie.director || "Unavailable")}</div>
+      ${writers.length ? '<div class="film-credit"><strong>Writers:</strong> ' +
+        escapeHTML(writers.join(", ")) + '</div>' : ""}
+      ${canExpand ? '<button class="crew-toggle" data-expand aria-expanded="false"></button>' : ""}
+      <div class="crew-list"></div>`;
+    const strip = section.querySelector(".cast-strip");
+    section.addEventListener("error", event => {
+      if (event.target.matches(".cast-photo img")) event.target.remove();
+    }, true);
+    function expand(all) {
+      section.classList.toggle("expanded", all);
+      if (strip) {
+        strip.innerHTML = (all ? cast : cast.slice(0,12)).map(castTile).join("");
+        strip.scrollLeft = 0;
+        section.querySelector("h4").textContent = all ? "Cast" : "Top Cast";
+      }
+      section.querySelectorAll("[data-expand]").forEach(b => {
+        b.setAttribute("aria-expanded", String(all));
+        b.textContent = b.classList.contains("crew-toggle")
+          ? (all ? "Show less" : (crew.length ? "All cast & crew" : "All cast")) : all ? "Show Less" : "See All";
+      });
+      section.querySelector(".crew-list").innerHTML = all && crew.length
+        ? "<h4>Crew</h4>" + crew.map(p => '<div class="film-credit"><strong>' +
+          escapeHTML(p.name) + '</strong> · ' + escapeHTML(p.job) + '</div>').join("") : "";
+    }
+    expand(false);
+    section.onclick = event => {
+      const heart = event.target.closest("[data-actor]");
+      if (heart) {
+        const key = heart.dataset.actor;
+        if (favoriteActors.has(key)) favoriteActors.delete(key);
+        else favoriteActors.add(key);
+        write("favorite-actors", [...favoriteActors]);
+        section.querySelectorAll("[data-actor]").forEach(b =>
+          b.setAttribute("aria-pressed", String(favoriteActors.has(b.dataset.actor))));
+      }
+      if (event.target.closest("[data-expand]")) {
+        expand(!section.classList.contains("expanded"));
+        section.scrollIntoView({block:"start"});
+      }
+    };
+  }
+
+  function showFilm(movie, imdbURL) {
+    const extras = filmExtras.get(movie.id) || {};
+    const content = $("#details-content");
+    const art = extras.backdrop ? "https://image.tmdb.org/t/p/w1280" + extras.backdrop : movie.poster;
+    content.innerHTML = `
+      <div class="film-hero">
+        <img class="film-art" alt="" src="${escapeHTML(art)}">
+        <div class="film-intro">
+          <img class="film-cover" alt="" ${posterAttributes(movie)}>
+          <div>
+            <div class="film-genre">${escapeHTML(movie.genres.slice(0,3).join(" / "))}</div>
+            <h2>${escapeHTML(movie.title)}</h2>
+            ${movieMetadata(movie)}
+          </div>
+        </div>
+      </div>
+      <div class="film-body">
+        <div class="film-actions">
+          <button id="film-play" hidden aria-expanded="false"></button>
+          <button id="details-save"></button>
+          ${watchedButton(movie,true)}
+          <button data-share="${movie.id}">${icon("share")} Share</button>
+        </div>
+        <div class="detail-trailer" hidden></div>
+        ${movie.overview ? '<p class="film-story">' + escapeHTML(movie.overview) + '</p>' : ""}
+        <section id="film-cast"></section>
+        <footer class="film-footer">
+          ${movie.releaseDate ? '<p>' + escapeHTML(releaseLabel(movie)) + '</p>' : ""}
+          <div class="film-links">
+            <a href="${escapeHTML(imdbURL)}" target="_blank" rel="noopener noreferrer">IMDb ↗</a>
+            <a href="https://letterboxd.com/search/films/${encodeURIComponent(movie.title)}/" target="_blank" rel="noopener noreferrer">Letterboxd ↗</a>
+            ${movie.tmdbId ? '<a href="https://www.themoviedb.org/movie/' + Number(movie.tmdbId) +
+              '" target="_blank" rel="noopener noreferrer">TMDB ↗</a>' : ""}
+          </div>
+        </footer>
+      </div>`;
+    content.scrollTop = 0;
+    const save = $("#details-save");
+    function updateSave() {
+      const saved = savedMovies.has(movie.id);
+      save.setAttribute("aria-pressed", String(saved));
+      save.innerHTML = icon("heart") + (saved ? "Saved" : "Save");
+    }
+    updateSave();
+    save.onclick = () => { saveMovie(movie.id); updateSave(); };
+    showCast(movie, extras);
+    showDetailTrailer(movie, $(".detail-trailer"));
+  }
+
   openDetails = async function (id) {
+    stopTrailer();
+    $("#details-dialog").classList.add("film-page");
+    $("#details-content").scrollTop = 0;
     const version = ++detailsVersion;
     let movie = bank.get(id);
 
@@ -1109,9 +1245,12 @@
 
     try {
       if (!movie && id < 0) {
-        movie = register(normalizeMovie(await api("/movie/" + (-id)), true));
+        movie = await fullMovie({tmdbId:-id});
       } else if (movie) {
-        movie = await fullMovie(movie);
+        if (movie.loaded && movie.tmdbId && !filmExtras.has(id)) {
+          try { movie = await fullMovie({tmdbId:movie.tmdbId}); }
+          catch { /* Saved details still work offline. */ }
+        } else movie = await fullMovie(movie);
       }
 
       if (!movie) throw new Error("This movie is not available.");
@@ -1122,52 +1261,7 @@
         ? "https://www.imdb.com/title/" + movie.imdbId + "/"
         : "https://www.imdb.com/find/?q=" + encodeURIComponent(movie.title);
 
-      $("#details-content").innerHTML = `
-        <div class="details-top">
-          <img class="details-poster" ${posterAttributes(movie)}
-            alt="${escapeHTML(movie.title)} poster">
-          <div>
-            <div class="eyebrow">${escapeHTML(movie.genres.join(" · "))}</div>
-            <h2>${escapeHTML(movie.title)}</h2>
-            ${movieMetadata(movie)}
-          </div>
-        </div>
-        <div class="details-body">
-          <p>${escapeHTML(movie.overview)}</p>
-          <p><strong>Directed by</strong><br>
-            ${escapeHTML(movie.director || "Not available")}</p>
-          <p><strong>Starring</strong><br>
-            ${escapeHTML(movie.cast.join(" · ") || "Not available")}</p>
-          <p><small>
-            ${movie.tmdbId
-              ? "Rating from TMDB. Release dates may vary by country."
-              : "Historical IMDb rating from your original catalog."}
-          </small></p>
-          <div class="film-links">
-            <a href="${escapeHTML(imdbURL)}" target="_blank"
-              rel="noopener noreferrer">IMDb</a>
-            <a href="https://letterboxd.com/search/films/${encodeURIComponent(movie.title)}/"
-              target="_blank" rel="noopener noreferrer">Letterboxd</a>
-            ${movie.tmdbId
-              ? `<a href="https://www.themoviedb.org/movie/${movie.tmdbId}"
-                   target="_blank" rel="noopener noreferrer">TMDB</a>`
-              : ""}
-          </div>
-          <div class="detail-trailer"></div>
-          ${watchedButton(movie, true)}
-          <button class="primary" id="details-save">
-            ${savedMovies.has(id) ? "Remove from watchlist" : "Add to watchlist"}
-          </button>
-        </div>
-      `;
-
-      showDetailTrailer(movie, $(".detail-trailer"));
-      $("#details-save").onclick = () => {
-        saveMovie(id);
-        $("#details-save").textContent = savedMovies.has(id)
-          ? "Remove from watchlist"
-          : "Add to watchlist";
-      };
+      showFilm(movie, imdbURL);
     } catch (error) {
       if (version !== detailsVersion) return;
 
@@ -1181,6 +1275,7 @@
   };
 
   $("#about-button").onclick = () => {
+    $("#details-dialog").classList.remove("film-page");
     ++detailsVersion;
 
     $("#details-content").innerHTML = `
@@ -1528,7 +1623,7 @@
   const AUTO_MS = 5000;
   const HOLD_MS = 550;
   let playback, currentCard, countdown, hold;
-  let soundWanted = true; // Start each visit with sound, respect mute until reload.
+  let soundWanted = read("trailer-sound", true) !== false;
   let ignoreRelease = false;
 
   function clearCountdown() {
@@ -1558,6 +1653,7 @@
     old.sound?.remove();
     old.player?.destroy();
     old.layer?.remove();
+    old.detailHost?.resetPlayer();
   }
 
   const speaker = '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9h4l5-4v14l-5-4H3Z"/>';
@@ -1591,7 +1687,14 @@
     };
     button.onclick = () => {
       if (!valid()) return;
-      soundWanted = !!session.blocked || session.muted;
+      if (session.blocked) {
+        session.blocked = false;
+        session.setSound(soundWanted);
+        player.playVideo();
+        return;
+      }
+      soundWanted = session.muted;
+      write("trailer-sound", soundWanted);
       session.blocked = false;
       session.setSound(soundWanted);
       // Some browsers require unMute and playVideo to run inside the same tap.
@@ -1614,6 +1717,7 @@
     }
     if (!preloadKeys) stopTrailer();
     const session = playback = {detail, host, preparing: !!preloadKeys, manual};
+    if (detail) session.detailHost = host;
     session.request = byHand => {
       clearCountdown();
       cancelHold();
@@ -1634,7 +1738,7 @@
     const fail = () => {
       if (!valid()) return;
       stopTrailer();
-      if (detail) host.querySelector("button").textContent = "Trailer unavailable · Retry";
+      if (detail) host.resetPlayer(true);
       else if (session.manual) toast("Trailer unavailable for this film.");
     };
     try {
@@ -1692,7 +1796,7 @@
               session.loading?.remove();
               session.blocked = false;
               layer.classList.add("playing");
-              if (detail) host.querySelector("button").textContent = "Replay trailer";
+              if (detail) host.classList.add("ready");
             }
             if (data === 0) stopTrailer();
           },
@@ -1706,16 +1810,27 @@
     } catch { fail(); }
   }
 
-  function showDetailTrailer(movie, host) {
-    const button = document.createElement("button");
-    button.className = "primary";
-    button.textContent = "Play trailer";
+  async function showDetailTrailer(movie, host) {
+    const button = $("#film-play");
+    const play = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 3l15 9-15 9Z"/></svg>';
+    host.resetPlayer = (failed = false) => {
+      button.setAttribute("aria-expanded", "false");
+      button.innerHTML = play + (failed ? "Retry" : "Trailer");
+      host.classList.remove("ready");
+      host.hidden = true;
+    };
+    host.resetPlayer();
+    try {
+      if (!(await trailerKeys(movie)).length || !host.isConnected) return;
+    } catch { return; }
+    button.hidden = false;
     button.onclick = () => {
-      button.textContent = "Play trailer";
+      if (playback?.host === host) return stopTrailer();
+      button.innerHTML = icon("close") + "Close";
+      button.setAttribute("aria-expanded", "true");
+      host.hidden = false;
       playTrailer(movie, host, true, true);
     };
-    host.append(button);
-    playTrailer(movie, host, true, false);
   }
 
   function scheduleTrailer(card) {
@@ -1818,7 +1933,13 @@
     stopTrailer();
     currentCard = null;
   }
-  $("#details-dialog").addEventListener("close", () => { resetTrailer(); syncTrailer(); });
+  $("#details-dialog").addEventListener("close", () => {
+    ++detailsVersion;
+    resetTrailer();
+    $("#details-dialog").classList.remove("film-page");
+    $("#details-content").replaceChildren();
+    syncTrailer();
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) resetTrailer();
     else syncTrailer();
@@ -1898,7 +2019,80 @@
       width:40px;height:40px;min-height:40px;flex:none;padding:0;border-radius:50%;
       transition:background .22s,color .22s,transform .18s;
     }
-    .detail-trailer .trailer-sound {margin:10px auto 0}
+    #details-dialog.film-page {
+      position:fixed;inset:0;width:100%;height:100dvh;max-width:none;max-height:none;
+      padding:0;margin:0;border:0;border-radius:0;background:#0d0d0e;overflow:hidden;
+    }
+    .film-page #details-content {
+      height:100%;overflow:auto;overscroll-behavior:contain;
+      padding-bottom:calc(30px + env(safe-area-inset-bottom));
+      --edge:max(17px, (100% - 900px) / 2);
+    }
+    .film-page #close-details {
+      top:calc(12px + env(safe-area-inset-top));right:16px;z-index:3;
+      background:#080808b8;backdrop-filter:blur(16px);border:1px solid #ffffff36;
+    }
+    .film-page .details-body {padding:calc(64px + env(safe-area-inset-top)) 24px;text-align:center}
+    .film-hero {position:relative;isolation:isolate;display:flex;align-items:end;
+      min-height:clamp(310px,46dvh,520px);padding:calc(98px + env(safe-area-inset-top)) var(--edge) 0}
+    .film-art,.film-hero::before {position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 32%;z-index:-2}
+    .film-hero::before {content:"";z-index:-1;background:linear-gradient(#0003,transparent 23%,#0d0d0eab 62%,#0d0d0e)}
+    .film-intro {display:flex;align-items:end;gap:clamp(14px,3vw,26px);width:100%;text-shadow:0 2px 8px #0009}
+    .film-cover {width:clamp(78px,23vw,152px);aspect-ratio:2/3;object-fit:cover;border-radius:7px;box-shadow:0 3px 20px #0006}
+    .film-genre {font-size:10px;letter-spacing:1.2px;text-transform:uppercase;line-height:1.5;color:#eee}
+    .film-intro h2 {margin:7px 0 12px;font:800 clamp(24px,6.6vw,48px)/1.08 Manrope,sans-serif;letter-spacing:-.04em;overflow-wrap:anywhere}
+    .film-intro .metadata {text-shadow:none;gap:5px}
+    .film-body {margin:0 var(--edge)}
+    .film-actions {display:flex;gap:8px;align-items:center;margin:22px 0 18px;flex-wrap:wrap}
+    .film-actions button {display:inline-flex;gap:7px;align-items:center;justify-content:center;
+      width:auto;margin:0;min-height:40px;padding:8px 14px;font-size:13px;font-weight:600;
+      color:#eee;border-radius:22px;border:1px solid #ffffff20;background:#202021}
+    .film-actions svg {width:18px;height:18px}
+    .film-actions button[aria-pressed=true] {color:#90cea1;border-color:#90cea166}
+    #details-save[aria-pressed=true] svg {fill:currentColor}
+    #film-play {background:#fafafa;color:#111}
+    .detail-trailer {display:flex;flex-direction:column;align-items:center;gap:8px}
+    .detail-trailer:not(.ready)::before {content:"Loading trailer…";color:#bbb;padding:8px}
+    .detail-trailer .trailer-sound {order:2}
+    .detail-player {width:100%;margin:0;max-width:740px}
+    .film-story {font-size:clamp(15px,2vw,17px);line-height:1.65;color:#ddd;margin:0 0 24px}
+    .detail-trailer:not([hidden]) + .film-story {margin-top:20px}
+    #film-cast {scroll-margin-top:calc(68px + env(safe-area-inset-top));border-top:1px solid #272728;padding-top:16px}
+    .cast-heading {display:flex;align-items:center;justify-content:space-between}
+    .cast-heading h3 {display:flex;align-items:center;gap:10px;margin:0;font:600 22px/1.3 Arial,sans-serif}
+    .cast-heading h3::before {content:"";width:4px;height:25px;border-radius:4px;background:#f5c518}
+    .cast-heading button {padding:10px 0 10px 14px;font:16px Arial,sans-serif;color:#649ff5}
+    #film-cast h4 {font:bold 12px Arial,sans-serif;color:#f5c518;text-transform:uppercase;letter-spacing:1.7px;margin:13px 0 11px}
+    .cast-strip {display:grid;grid-auto-flow:column;grid-auto-columns:clamp(92px,25vw,140px);
+      gap:10px;overflow-x:auto;touch-action:pan-x pan-y;scroll-snap-type:x proximity;
+      overscroll-behavior-x:contain;scrollbar-width:thin;margin-bottom:26px}
+    .expanded .cast-strip {grid-auto-flow:row;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));row-gap:20px}
+    .cast-tile {min-width:0;scroll-snap-align:start;font:clamp(13px,1.8vw,15px)/1.25 Arial,sans-serif;overflow-wrap:anywhere}
+    .cast-photo {position:relative;display:grid;place-items:center;aspect-ratio:2/3;background:linear-gradient(145deg,#383839,#1d1d1f);color:#aaa;font-size:22px}
+    .cast-photo img {position:absolute;width:100%;height:100%;inset:0;object-fit:cover}
+    .cast-photo button {position:absolute;bottom:3px;left:3px;width:33px;height:33px;display:grid;place-items:center;
+      border:1px solid #ffffff38;background:#080808aa;border-radius:50%;color:white;touch-action:pan-x pan-y}
+    .cast-photo svg {width:21px;height:21px}
+    .cast-photo button[aria-pressed=true] svg {fill:#fff}
+    .cast-tile b {display:block;font-weight:400;margin:5px 0 2px}
+    .cast-tile > span,.film-credit {color:#bbb}
+    .film-credit,.crew-toggle {display:block;width:100%;text-align:left;padding:14px 0;border-top:1px solid #262628;font-size:16px;line-height:1.45}
+    .film-credit strong,.crew-toggle {font-weight:600;color:white}
+    .crew-toggle::after {content:"›";float:right;color:#888;font:24px/20px Arial}
+    .expanded .crew-toggle::after {transform:rotate(-90deg)}
+    .film-footer {border-top:1px solid #262628;color:#aaa;font-size:13px}
+    .film-footer a {text-decoration:none;color:#ccc}
+    @media(max-width:650px) {
+      .film-actions {gap:5px}
+      .film-actions button {flex:1;padding:8px 5px;gap:4px;font-size:11px}
+      .film-actions svg {width:15px;height:15px}
+      .cast-strip:not(.expanded) {margin-right:-17px;padding-right:17px;scrollbar-width:none}
+      .film-intro .runtime {margin-left:0}
+    }
+    @media(max-width:360px) {
+      .film-actions button {flex-direction:column;border-radius:12px}
+    }
+
     .trailer-sound.quiet {background:#fff;color:#111;border-color:#fff}
     @media(max-width:650px) {
       .trailer-countdown {left:16px;top:calc(105px + env(safe-area-inset-top,0px))}
