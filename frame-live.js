@@ -25,13 +25,22 @@
   function write(name, value) {
     try {
       localStorage.setItem(PREFIX + name, JSON.stringify(value));
+      return true;
     } catch {
       if (!storageWarningShown) {
         storageWarningShown = true;
         toast("Browser storage is full or unavailable. History may not persist.");
       }
+      return false;
     }
   }
+
+  const watchedRecords = new Map(
+    (Array.isArray(read("watched", [])) ? read("watched", []) : [])
+      .filter(movie => movie && Number.isFinite(movie.id))
+      .map(movie => [movie.id, movie])
+  );
+  let watchedAliases = new Set();
 
   const seen = new Set(read("seen", []));
   const cursors = read("cursors", {});
@@ -111,6 +120,82 @@
     }
 
     return keys;
+  }
+
+
+  function rebuildWatchedAliases() {
+    watchedAliases = new Set([...watchedRecords.values()].flatMap(identityKeys));
+  }
+
+  function isWatched(movie) {
+    return watchedRecords.has(movie.id) ||
+      identityKeys(movie).some(key => watchedAliases.has(key));
+  }
+
+  rebuildWatchedAliases();
+
+  const eyeIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>';
+
+  function watchedButton(movie, details = false) {
+    const checked = isWatched(movie);
+    return `<button class="${details ? "primary watched-details" : "action"}"
+      data-watched="${movie.id}" aria-pressed="${checked}"
+      aria-label="${checked ? "Unmark watched" : "Mark watched"}: ${escapeHTML(movie.title)}">
+      ${details ? eyeIcon : '<span class="action-circle">' + eyeIcon + '</span>'}
+      <span>${checked ? "Watched ✓" : "Watched"}</span>
+    </button>`;
+  }
+
+  const originalMovieCard = movieCard;
+  movieCard = function (movie, index) {
+    return originalMovieCard(movie, index).replace(
+      '<div class="movie-actions">',
+      '<div class="movie-actions">' + watchedButton(movie)
+    );
+  };
+
+  const watchedNav = document.createElement("button");
+  watchedNav.className = "nav-button";
+  watchedNav.dataset.view = "watched";
+  watchedNav.innerHTML = eyeIcon + '<span class="nav-text">Watched</span>' +
+    '<span class="count" id="watched-count">0</span>';
+  document.querySelector(".navigation").appendChild(watchedNav);
+
+  function toggleWatched(id) {
+    const movie = bank.get(id);
+    if (!movie) return;
+    rememberPosition();
+    const removing = isWatched(movie);
+    if (removing) {
+      for (const [key, record] of watchedRecords) {
+        if (key === id || identityKeys(record).some(alias =>
+          identityKeys(movie).includes(alias))) watchedRecords.delete(key);
+      }
+    } else {
+      watchedRecords.set(id, { ...movie, watchedAt: Date.now() });
+    }
+    rebuildWatchedAliases();
+    const persisted = write("watched", [...watchedRecords.values()]);
+    for (const state of states.values()) {
+      if (state.view !== "feed") continue;
+      const previousIndex = Math.max(0, state.items.findIndex(item =>
+        item.id === state.anchor));
+      state.items = state.items.filter(item => !isWatched(item));
+      if (!state.items.some(item => item.id === state.anchor)) {
+        state.anchor = state.items[Math.min(previousIndex, state.items.length - 1)]?.id ?? null;
+      }
+    }
+    // Do not let the removed card overwrite the new feed anchor.
+    displayedState = null;
+    render();
+    document.querySelectorAll("[data-watched]").forEach(button => {
+      const item = bank.get(Number(button.dataset.watched));
+      if (item) button.outerHTML = watchedButton(item,
+        button.classList.contains("watched-details"));
+    });
+    toast(persisted
+      ? removing ? "Removed from watched" : "Marked watched — hidden from your feed"
+      : "Updated for this session only. Browser storage is unavailable.");
   }
 
   function wasSeen(movie) {
@@ -456,8 +541,8 @@
       gridTop: 0,
       busy: false,
       error: "",
-      more: view !== "watchlist",
-      sources: view === "watchlist" ? [] : buildSources(mode, query),
+      more: !["watchlist", "watched"].includes(view),
+      sources: ["watchlist", "watched"].includes(view) ? [] : buildSources(mode, query),
       sourceIndex: 0
     };
 
@@ -568,6 +653,8 @@
         ? state.error
         : state.more
           ? "Keep discovering."
+          : state.view === "watched"
+            ? state.items.length ? "Your watched movies are kept here." : "No watched movies found. Tap the eye on a film to mark it watched."
           : state.view === "watchlist"
             ? "Your saved films are kept here."
             : state.query
@@ -686,7 +773,7 @@
           if (!state.query && !localFilter(movie)) continue;
 
           if (state.view === "feed") {
-            if (isSavedMovie(movie) || wasSeen(movie)) continue;
+            if (isWatched(movie) || isSavedMovie(movie) || wasSeen(movie)) continue;
           }
 
           // Deduplicate aliases within the current queue.
@@ -781,6 +868,8 @@
     // Retain the old catalog so existing watchlist IDs still work.
     movies.forEach(movie => bank.set(movie.id, movie));
 
+    watchedRecords.forEach(movie => register(movie));
+
     for (const movie of read("saved-records", [])) {
       if (movie && Number.isFinite(movie.id)) register(movie);
     }
@@ -835,7 +924,8 @@
     $("#page-title").textContent = {
       feed: "For you",
       explore: "Explore",
-      watchlist: "Your watchlist"
+      watchlist: "Your watchlist",
+      watched: "Watched"
     }[view];
 
     $("#release-note").hidden = true;
@@ -849,14 +939,18 @@
     });
 
     $("#saved-count").textContent = savedMovies.size;
+    $("#watched-count").textContent = watchedRecords.size;
+    $(".tabs").hidden = view === "watched";
+    $("#filter-button").hidden = view === "watched";
 
     const state = createState();
 
-    if (view === "watchlist") {
+    if (view === "watchlist" || view === "watched") {
       const query = search.value.trim().toLowerCase();
 
-      state.items = [...savedMovies]
-        .map(id => bank.get(id))
+      state.items = (view === "watched"
+        ? [...watchedRecords.values()].sort((a, b) => (b.watchedAt || 0) - (a.watchedAt || 0))
+        : [...savedMovies].map(id => bank.get(id)))
         .filter(Boolean)
         .filter(movie => !query || [
           movie.title, movie.director, ...movie.genres, ...movie.cast
@@ -866,7 +960,7 @@
     } else if (view === "feed") {
       // A saved movie disappears when returning to the feed.
       // Saving the visible card itself does not abruptly move the screen.
-      state.items = state.items.filter(movie => !isSavedMovie(movie));
+      state.items = state.items.filter(movie => !isWatched(movie) && !isSavedMovie(movie));
 
       if (!state.items.some(movie => movie.id === state.anchor)) {
         state.anchor = state.items[0]?.id ?? null;
@@ -948,7 +1042,7 @@
     // currently displayed card in place until the user moves on.
     for (const state of states.values()) {
       if (state.view !== "feed" || state === activeState) continue;
-      state.items = state.items.filter(movie => !isSavedMovie(movie));
+      state.items = state.items.filter(movie => !isWatched(movie) && !isSavedMovie(movie));
     }
   };
 
@@ -1007,6 +1101,7 @@
                    target="_blank" rel="noopener noreferrer">TMDB</a>`
               : ""}
           </div>
+          ${watchedButton(movie, true)}
           <button class="primary" id="details-save">
             ${savedMovies.has(id) ? "Remove from watchlist" : "Add to watchlist"}
           </button>
@@ -1042,7 +1137,7 @@
           on this browser. Returning to a feed keeps your place.</p>
         <p>New movie ratings come from TMDB, not IMDb.
           Historical watchlist entries keep their original IMDb ratings.</p>
-        <p>Your watchlist and viewing history stay on this device.
+        <p>Your watchlist, watched list and viewing history stay on this device.
           Clearing browser data removes that history.</p>
         <p><a href="https://www.themoviedb.org" target="_blank"
           rel="noopener noreferrer">Movie data and images: TMDB</a></p>
@@ -1062,6 +1157,8 @@
   $("#filters").appendChild(creditsButton);
 
   document.addEventListener("click", event => {
+    const watched = event.target.closest("[data-watched]");
+    if (watched) toggleWatched(Number(watched.dataset.watched));
     if (event.target.closest("[data-live-retry]")) start();
     if (event.target.closest("[data-live-more]") && activeState) {
       loadMore(activeState);
@@ -1346,3 +1443,4 @@
 
   if (movies.length) render();
 })();
+
