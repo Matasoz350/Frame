@@ -1335,8 +1335,8 @@
       <button id="about-button">About the catalog</button>
 
       <div class="device-note">
-        Your watchlist and preferences<br>
-        are saved on this device.
+        Open Profile to sync your lists<br>
+        across devices.
       </div>
     </div>
   </aside>
@@ -2410,7 +2410,7 @@
       let persisted = true;
 
       try {
-        localStorage.setItem(
+        if (!window.frameSignedIn) localStorage.setItem(
           "frame-watchlist",
           JSON.stringify([...savedMovies])
         );
@@ -3356,7 +3356,7 @@
 })();
 </script>
 
-<script src="./frame-live.js?v=9"></script>
+<script src="./frame-live.js?v=10"></script>
 </body>
 </html>
 

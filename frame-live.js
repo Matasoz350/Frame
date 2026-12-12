@@ -20,9 +20,149 @@
     }
   }
 
+  // Account snapshots are separate from the existing guest storage.
+  const profileURL = "https://frame-profiles.m-ozarovskis.workers.dev/v1";
+  const sessionKey = PREFIX + "account";
+  const groups = ["saved","watched","actors"];
+  let account = null, syncing = false, syncTimer, statusText = "";
+  const bytes = new TextEncoder();
+  function encode64(data) {
+    let str = "";
+    for(let i=0;i<data.length;i+=8192) str+=String.fromCharCode(...data.slice(i,i+8192));
+    return btoa(str);
+  }
+  function newCode() {
+    return encode64(crypto.getRandomValues(new Uint8Array(24))).replaceAll("+","-").replaceAll("/","_");
+  }
+  async function exchange(code, revision, value) {
+    if (!/^[\w-]{32}$/.test(code)) throw Error("Enter your 32-character Frame sign-in code.");
+    const derive = purpose => crypto.subtle.digest("SHA-256",bytes.encode("Frame/v1/"+purpose+"/"+code));
+    const key = await crypto.subtle.importKey("raw",await derive("privacy"),"AES-GCM",false,["encrypt","decrypt"]);
+    const token = Array.from(new Uint8Array(await derive("access")),b=>b.toString(16).padStart(2,"0")).join("");
+    const options = {headers:{Authorization:"Bearer "+token},credentials:"omit",redirect:"error",cache:"no-store",
+      signal:AbortSignal.timeout(15000)};
+    if(value) {
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const cipher = await crypto.subtle.encrypt({name:"AES-GCM",iv},key,bytes.encode(JSON.stringify(value)));
+      options.method = "PUT";
+      options.headers["If-Match"] = String(revision);
+      options.body = encode64(new Uint8Array([...iv,...new Uint8Array(cipher)]));
+      if(options.body.length>1000000) throw Error("Collection too large to sync.");
+    }
+    const res = await fetch(profileURL,options).catch(()=>null);
+    if(res?.status===409) return null;
+    if(res?.status===404 && !value) throw Error("Account unavailable. Check your code and try again.");
+    if(!res?.ok) throw Error("Frame accounts are unavailable right now. Your guest lists stay on this device.");
+    const row = await res.json();
+    if(!Number.isSafeInteger(row.revision)) throw Error("Invalid sync response.");
+    if(value) return row.revision;
+    const raw = Uint8Array.from(atob(row.data),c=>c.charCodeAt(0));
+    const plain = await crypto.subtle.decrypt({name:"AES-GCM",iv:raw.slice(0,12)},key,raw.slice(12));
+    return {code,revision:row.revision,base:JSON.parse(new TextDecoder().decode(plain))};
+  }
+  function collection(name) {
+    const compact = m => {
+      const {id,title,year,poster,originalTitle,releaseDate,rating,runtime,watchedAt,genres,tmdbId,ratingSource} = m;
+      return {id,title,year,poster:poster===PLACEHOLDER?"":poster,originalTitle,releaseDate,rating,runtime,watchedAt,genres,tmdbId,ratingSource};
+    };
+    return {name,saved:[...savedMovies].map(id=>compact(bank.get(id)||{id})),
+      watched:[...watchedRecords.values()].map(compact),
+      actors:[...favoriteActors].map(id=>({id,card:actors.get(id)}))};
+  }
+  function installLists(data) {
+    const movie = m => {
+      if(!bank.has(m.id)) register({...m,poster:m.poster||PLACEHOLDER,genres:m.genres||[],cast:[],loaded:false,hasPoster:!!m.poster});
+      return bank.get(m.id);
+    };
+    savedMovies = new Set(data.saved.map(m=>movie(m).id));
+    watchedRecords.clear();
+    data.watched.forEach(m=>watchedRecords.set(m.id,{...movie(m),watchedAt:m.watchedAt}));
+    rebuildWatchedAliases();
+    favoriteActors.clear();
+    data.actors.forEach(({id,card})=>{favoriteActors.add(id);if(card) actors.set(id,card);});
+    states.clear();
+    activeState = displayedState = null;
+    if(ready) render();
+    syncHearts();
+    if($("#profile-tabs")) drawCollection();
+  }
+  function status(msg) {
+    statusText = msg;
+    if($("#sync-status")) $("#sync-status").textContent=msg;
+  }
+  function cacheAccount() {
+    try { sessionStorage.setItem(sessionKey,JSON.stringify(account)); }
+    catch { status("This session can’t be restored. Keep your sign-in code."); }
+  }
+  function queueChanges() {
+    if(!account) return;
+    account.pending = collection(account.base.name);
+    status("Saving…");
+    cacheAccount();
+    clearTimeout(syncTimer);
+    syncTimer=setTimeout(syncAccount,200);
+  }
+  // Apply local additions and removals to the latest revision, preserving other devices' changes.
+  function mergeLists(base,local,remote) {
+    const out = {...remote};
+    for(const group of groups) {
+      const rows = new Map(remote[group].map(m=>[m.id,m]));
+      const before = new Set(base[group].map(m=>m.id));
+      for(const row of local[group]) {
+        if(!before.delete(row.id)) rows.set(row.id,row);
+      }
+      before.forEach(id=>rows.delete(id));
+      out[group]=[...rows.values()];
+    }
+    return out;
+  }
+  async function syncAccount() {
+    const user = account;
+    if(!user || syncing || !ready) return;
+    syncing=true;
+    try {
+      for(let i=0;i<5;i++) {
+        const latest = await exchange(user.code);
+        if(user!==account) return;
+        const changed = latest.revision!==user.revision;
+        const pending = user.pending;
+        const merged = pending ? mergeLists(user.base,pending,latest.base) : latest.base;
+        const revision = pending ? await exchange(user.code,latest.revision,merged) : latest.revision;
+        if(!revision) continue;
+        if(user!==account) return;
+        if(user.pending!==pending) {
+          user.pending=mergeLists(pending,user.pending,merged);
+        } else delete user.pending;
+        user.base=merged;
+        user.revision=revision;
+        if(changed) installLists(user.pending||merged);
+        status(user.pending?"Saving…":"Synced");
+        cacheAccount();
+        if(!user.pending) return;
+      }
+      status("Sync pending · Tap to retry");
+    } catch { status("Offline · Tap to retry sync"); }
+    finally { syncing=false; }
+  }
+  function enterAccount(user) {
+    account=user;
+    window.frameSignedIn=true;
+    status(user.pending?"Saving…":"Synced");
+    cacheAccount();
+    installLists(user.pending||user.base);
+  }
+  window.addEventListener("online",syncAccount);
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden) syncAccount();});
+  try { account=JSON.parse(sessionStorage.getItem(sessionKey)); } catch {}
+  window.frameSignedIn=!!account;
+
   let storageWarningShown = false;
 
   function write(name, value) {
+    if (account && ["saved-records","watched","favorite-actors","actor-cards"].includes(name)) {
+      if(name==="watched"||name==="favorite-actors") queueMicrotask(queueChanges);
+      return true;
+    }
     try {
       localStorage.setItem(PREFIX + name, JSON.stringify(value));
       return true;
@@ -189,7 +329,7 @@
     if (keepCard) {
       $("#watched-count").textContent = watchedRecords.size;
       const card = feed.querySelector(`.movie[data-id="${id}"]`);
-      if (!removing && card) {
+      if (!removing && card && !stack.length) {
         if ($("#details-dialog").open) $("#details-dialog").close();
         const next = card.nextElementSibling;
         if (next) feed.scrollTo({top: next.offsetTop,
@@ -918,9 +1058,10 @@
     // Retain the old catalog so existing watchlist IDs still work.
     movies.forEach(movie => bank.set(movie.id, movie));
 
+    if(account) enterAccount(account);
     watchedRecords.forEach(movie => register(movie));
 
-    for (const movie of read("saved-records", [])) {
+    for (const movie of account ? [] : read("saved-records", [])) {
       if (movie && Number.isFinite(movie.id)) register(movie);
     }
 
@@ -936,6 +1077,7 @@
       setupFilters();
       persistSavedRecords();
       ready = true;
+      syncAccount();
 
       render();
 
@@ -1089,6 +1231,7 @@
 
   saveMovie = function (id, forceSave = false) {
     oldSaveMovie(id, forceSave);
+    queueChanges();
     persistSavedRecords();
 
     // Remove saved titles from other queued feeds, but leave the
@@ -1120,8 +1263,8 @@
 
   const peopleNav = document.createElement("button");
   peopleNav.className = "nav-button";
-  peopleNav.setAttribute("aria-label","Liked actors");
-  peopleNav.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="7" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></svg><span class="nav-text">Actors</span>';
+  peopleNav.setAttribute("aria-label","Profile");
+  peopleNav.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="7" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></svg><span class="nav-text">Profile</span>';
   $(".navigation").append(peopleNav);
   const filmDialog = $("#details-dialog");
   const contentPane = $("#details-content");
@@ -1154,7 +1297,7 @@
     const page = stack.pop();
     contentPane.replaceChildren(...page.nodes);
     previous.hidden = !stack.length;
-    if ($("#liked-grid")) drawLikes();
+    if ($("#profile-tabs")) drawCollection();
     $(".people")?.resume?.();
     syncHearts();
     contentPane.scrollTop = page.top;
@@ -1203,9 +1346,140 @@
       {id:key,name:/^\d+$/.test(key) ? "Actor #" + key : key})).join("") ||
       '<p class="people-empty">Tap the heart on a cast portrait to keep your favorite actors here.</p>';
   }
-  peopleNav.onclick = async () => {
+  let selectedList=0;
+  function drawCollection() {
+    const box=$("#profile-results");
+    if(!box) return;
+    $$("#profile-tabs button").forEach((el,i)=>el.setAttribute("aria-pressed",String(i===selectedList)));
+    if(selectedList===2) {
+      box.innerHTML='<div id="liked-grid"></div>';
+      loadActors();
+      return;
+    }
+    const items = selectedList ? [...watchedRecords.values()] : [...savedMovies].map(id=>bank.get(id)).filter(Boolean);
+    box.innerHTML = items.length ? '<div class="profile-films">'+items.reverse().map(m=>
+      '<button data-library="'+Number(m.id)+'"><img loading="lazy" alt="" src="'+escapeHTML(m.poster)+'"><b>'+escapeHTML(m.title)+'</b><small>'+escapeHTML(m.year)+'</small></button>').join("")+'</div>' :
+      '<div class="pf-empty">'+(selectedList?eyeIcon:icon("heart"))+'<b>'+(selectedList?"No watched films yet":"Your watchlist is empty")+'</b><span>'+
+      (selectedList?"Mark a film as watched to find it here.":"Tap the heart on a film to save it here.")+'</span></div>';
+    box.querySelectorAll("[data-library]").forEach(b=>b.onclick=()=>{pushPage();openDetails(Number(b.dataset.library));});
+  }
+  function showProfile() {
+    const name=account?.base.name;
+    const bg=[...filmExtras.values()].reverse().find(x=>x.backdrop)?.backdrop;
+    const cover=bg?IMAGE+bg:bank.get(Number(currentCard?.dataset.id || displayedState?.anchor))?.poster;
+    contentPane.innerHTML='<section class="people frame-profile">'+
+      '<div class="pf-cover"></div><div class="pf-head"><div><button id="pf-name">'+escapeHTML(name||"Sign in")+'</button>'+
+      (account?'<button id="sync-status">'+escapeHTML(statusText)+'</button>':'<button id="pf-create">Create account</button>')+
+      '</div><button id="pf-avatar" aria-label="'+(account?"Account settings":"Create account")+'">'+
+      (name?escapeHTML([...name][0].toUpperCase()):peopleNav.querySelector("svg").outerHTML)+'<span>'+(account?'⋯':'+')+'</span></button></div>'+
+      '<div id="profile-tabs" role="group" aria-label="Collections">'+
+      [icon("heart"),eyeIcon,peopleNav.querySelector("svg").outerHTML].map((svg,i)=>'<button>'+svg+["Watchlist","Watched","Favorite actors"][i]+'</button>').join("")+
+      '</div><div id="profile-results"></div></section>';
+    if(cover && cover.startsWith("https://image.tmdb.org/")) $(".pf-cover").style.backgroundImage='url("'+cover+'")';
+    if(account?.base.photo) $("#pf-avatar").prepend(photoElement(account.base.photo));
+    $("#pf-name").onclick=()=>accountPage(false);
+    $("#pf-avatar").onclick=()=>accountPage(true);
+    if(!account) $("#pf-create").onclick=()=>accountPage(true);
+    else $("#sync-status").onclick=syncAccount;
+    $$("#profile-tabs button").forEach((el,i)=>el.onclick=()=>{selectedList=i;drawCollection();});
+    drawCollection();
+  }
+  function photoElement(src) {
+    const photo=new Image();
+    photo.alt="";
+    photo.src=src;
+    return photo;
+  }
+  async function thumbnail(file) {
+    if(!file) return "";
+    if(file.size>12000000) throw Error("Choose a picture under 12 MB.");
+    const url=URL.createObjectURL(file);
+    try {
+      const photo=photoElement(url);
+      await photo.decode();
+      const canvas=document.createElement("canvas");
+      canvas.width=canvas.height=224;
+      const w=photo.naturalWidth,h=photo.naturalHeight,s=Math.min(w,h);
+      canvas.getContext("2d").drawImage(photo,(w-s)/2,(h-s)/2,s,s,0,0,224,224);
+      return canvas.toDataURL("image/jpeg",.82);
+    } finally {URL.revokeObjectURL(url);}
+  }
+  peopleNav.onclick=()=>{
     pushPage();
-    contentPane.innerHTML = '<section class="people"><div class="person-inner"><div class="person-label">Your collection</div><h2>Liked actors</h2><div id="liked-grid"></div></div></section>';
+    selectedList=0;
+    showProfile();
+    syncAccount();
+  };
+  function accountPage(create, fresh=false) {
+    const signed=!!account;
+    const form=document.createElement("form");
+    form.className="pf-form";
+    const title=signed?(fresh?"Save your sign-in code":"Your account"):create?"Create account":"Sign in";
+    form.innerHTML='<button type="button" class="pf-return">‹ &nbsp; Profile</button><h2>'+title+'</h2>'+
+      (signed?'<p>Anyone with this code can access your lists. Keep it private in a password manager. Lost codes cannot be recovered.</p>'+
+        '<label>Private sign-in code<input id="pf-code" readonly type="password"></label><button type="button" id="pf-show">Show code</button> <button type="button" id="pf-copy">Copy code</button>'+
+        '<button class="primary">Done</button><button type="button" id="pf-out">Sign out</button>':
+      (create?'<label>Username<input id="pf-input" maxlength="28" required autocomplete="nickname" placeholder="Choose a name"></label>'+
+        '<label>Profile picture (optional)<input id="pf-photo" type="file" accept="image/*"></label>'+
+        '<label><input id="pf-import" type="checkbox"> Copy guest lists into my account</label><p>We’ll create a private code for signing in on other devices. Save it somewhere safe.</p>':
+        '<label>Private sign-in code<input id="pf-input" type="password" required autocomplete="current-password" placeholder="Paste your Frame code"></label>')+
+      '<button class="primary">'+title+'</button><button type="button" id="pf-switch">'+(create?"Already have a code? Sign in":"Create account")+'</button>')+
+      '<p role="status"></p>';
+    contentPane.replaceChildren(form);
+    contentPane.scrollTop=0;
+    const msg=form.querySelector("[role=status]");
+    $(".pf-return").onclick=showProfile;
+    if(signed) {
+      const input=$("#pf-code");
+      input.value=account.code;
+      $("#pf-show").onclick=e=>{
+        input.type=input.type==="password"?"text":"password";
+        e.currentTarget.textContent=input.type==="text"?"Hide code":"Show code";
+      };
+      $("#pf-copy").onclick=async()=>{
+        try {await navigator.clipboard.writeText(input.value);msg.textContent="Code copied.";}
+        catch {input.type="text";input.select();msg.textContent="Select Copy to save your code.";}
+      };
+      $("#pf-out").onclick=async()=>{
+        if(account.pending) await syncAccount();
+        if(account.pending) {msg.textContent="Your changes haven’t synced. Try again when online.";return;}
+        if(!confirm("Sign out? You’ll need your private code to sign in again.")) return;
+        sessionStorage.removeItem(sessionKey);
+        location.reload();
+      };
+      form.onsubmit=e=>{e.preventDefault();showProfile();};
+      return;
+    }
+    $("#pf-switch").onclick=()=>accountPage(!create);
+    form.onsubmit=async e=>{
+      e.preventDefault();
+      const value=$("#pf-input").value.trim();
+      if(!value||!ready) {msg.textContent=ready?"Enter a name or code.":"Wait for the film catalog to finish loading.";return;}
+      form.querySelectorAll("button,input").forEach(el=>el.disabled=true);
+      msg.textContent="Connecting…";
+      try {
+        let user;
+        if(create) {
+          const code=newCode();
+          const base=$("#pf-import").checked?collection(value):{name:value,saved:[],watched:[],actors:[]};
+          base.photo=await thumbnail($("#pf-photo").files[0]);
+          const revision=await exchange(code,0,base);
+          if(!revision) throw Error("Please try again.");
+          user={code,base,revision};
+        } else user=await exchange(value);
+        enterAccount(user);
+        if(form.isConnected && filmDialog.open) {
+          if(create) accountPage(false,true);
+          else showProfile();
+        }
+      } catch(err) {
+        msg.textContent=err.message;
+        form.querySelectorAll("button,input").forEach(el=>el.disabled=false);
+      }
+    };
+  }
+
+  async function loadActors() {
     drawLikes();
     const missing = [...favoriteActors].filter(k=>/^\d+$/.test(k) && !actors.get(k)?.name);
     for(let i=0;i<missing.length && $("#liked-grid");i+=30) {
@@ -1604,8 +1878,7 @@
           on this browser. Returning to a feed keeps your place.</p>
         <p>New movie ratings come from TMDB, not IMDb.
           Historical watchlist entries keep their original IMDb ratings.</p>
-        <p>Your watchlist, watched list and viewing history stay on this device.
-          Clearing browser data removes that history.</p>
+        <p>Guest lists and viewing history stay on this device. Signed-in accounts sync your watchlist, watched films and favorite actors.</p>
         <p><a href="https://www.themoviedb.org" target="_blank"
           rel="noopener noreferrer">Movie data and images: TMDB</a></p>
         <p>This product uses the TMDB API but is not endorsed or certified by TMDB.</p>
@@ -2006,11 +2279,13 @@
     button.onclick = () => {
       if (!valid()) return;
       if (session.blocked) {
+        session.triedAudio = true;
         session.blocked = false;
         session.setSound(soundWanted);
         player.playVideo();
         return;
       }
+      session.triedAudio = true;
       soundWanted = session.muted;
       write("trailer-sound", soundWanted);
       session.blocked = false;
@@ -2018,7 +2293,7 @@
       // Some browsers require unMute and playVideo to run inside the same tap.
       if (soundWanted) player.playVideo();
     };
-    session.setSound(soundWanted);
+    session.setSound(false);
     // YouTube can change volume independently, including from its details controls.
     session.soundCheck = setInterval(() => {
       if (!valid() || session.blocked || player.getPlayerState() !== 1) return;
@@ -2075,47 +2350,60 @@
       session.player = new YT.Player(mount, {
         host: "https://www.youtube-nocookie.com",
         videoId: keys[0],
-        playerVars: {playsinline: 1, controls: detail ? 1 : 0, iv_load_policy: 3, rel: 0, origin: location.origin},
+        playerVars: {mute:1, playsinline: 1, controls: detail ? 1 : 0, iv_load_policy: 3, rel: 0, origin: location.origin},
         events: {
           onReady({target}) {
             if (!valid()) return;
+            target.mute();
             session.begin = () => {
               setupSound(session, host, target, valid);
-              // Some WebViews leave playback unstarted without firing onAutoplayBlocked.
-              session.audioTimeout = setTimeout(() => {
-                if (!valid() || session.muted || session.blocked) return;
-                if ([-1, 2, 5].includes(target.getPlayerState())) {
+              session.retry = () => {
+                if (!valid() || session.blocked) return;
+                clearTimeout(session.audioTimeout);
+                if (!session.retried) {
+                  session.retried = true;
                   session.setSound(false);
+                  session.audioTimeout = setTimeout(check, 2200);
+                  target.playVideo();
+                } else {
+                  clearTimeout(session.timeout);
+                  session.loading?.remove();
+                  session.blocked = true;
+                  session.setSound(false);
+                }
+              };
+              function check() {
+                if(!valid()) return;
+                const state=target.getPlayerState();
+                if(state===1) session.started();
+                else if(state!==3) session.retry();
+                else session.audioTimeout=setTimeout(check,1000);
+              }
+              session.started = () => {
+                clearTimeout(session.timeout);
+                clearTimeout(session.audioTimeout);
+                session.loading?.remove();
+                session.blocked = false;
+                layer.classList.add("playing");
+                if (detail) host.classList.add("ready");
+                if(!session.triedAudio && !session.retried && soundWanted) {
+                  session.triedAudio=true;
+                  session.setSound(true);
+                  session.audioTimeout=setTimeout(check,900);
                   target.playVideo();
                 }
-              }, 3000);
+              };
+              session.audioTimeout = setTimeout(check,1500);
               target.playVideo();
             };
             if (!session.preparing) session.begin();
           },
-          onAutoplayBlocked({target}) {
-            if (!valid()) return;
-            // A muted fallback is temporary. Keep the listener's sound preference.
-            if (!session.muted) {
-              session.setSound(false);
-              target.playVideo();
-            } else {
-              clearTimeout(session.timeout);
-              session.loading?.remove();
-              session.blocked = true;
-              session.setSound(false);
-            }
+          onAutoplayBlocked() {
+            if (valid()) session.retry?.();
           },
           onStateChange({data}) {
             if (!valid()) return;
-            if (data === 1) {
-              clearTimeout(session.timeout);
-              clearTimeout(session.audioTimeout);
-              session.loading?.remove();
-              session.blocked = false;
-              layer.classList.add("playing");
-              if (detail) host.classList.add("ready");
-            }
+            if (data === 1) session.started?.();
             if (data === 0) stopTrailer();
           },
           onError() {
@@ -2451,6 +2739,35 @@
     @media(max-width:650px) {
       .navigation .nav-button {min-width:0;width:20%;padding:8px 2px}
     }
+    .people.frame-profile {position:relative;isolation:isolate;min-height:100%;padding:0 0 32px;background:#080808}
+    .pf-cover {position:absolute;inset:0 0 auto;height:calc(190px + env(safe-area-inset-top));z-index:-1;
+      background:linear-gradient(130deg,#386153,#253440 60%,#526359) center 36%/cover}
+    .pf-cover:after {content:"";position:absolute;inset:0;background:linear-gradient(#08080855,#080808af 39%,#080808 95%)}
+    .pf-head {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:calc(94px + env(safe-area-inset-top)) var(--edge) 32px}
+    .pf-head button,.pf-form button:not(.primary) {padding:0;min-height:36px;text-align:left;color:#b9b9be;font-size:13px}
+    #pf-name {display:block;font:800 clamp(28px,6vw,42px)/1.16 Manrope,sans-serif;letter-spacing:-.04em;color:white;overflow-wrap:anywhere}
+    #pf-avatar {display:grid;place-items:center;position:relative;width:clamp(84px,22vw,115px);aspect-ratio:1;flex:none;border-radius:50%;
+      background:linear-gradient(145deg,#303435,#101011);border:1px solid #ffffff44;font:700 33px Manrope,sans-serif;color:white}
+    #pf-avatar img {position:absolute;inset:0;width:100%;border-radius:50%}
+    #pf-avatar svg {height:42%;width:42%;color:#bbb}
+    #pf-avatar span {position:absolute;right:0;bottom:0;background:#99dab7;color:#091c15;border:3px solid #080808;border-radius:50%;width:29px;height:29px;text-align:center;font:600 20px/23px sans-serif}
+    #profile-tabs {display:flex;border-bottom:1px solid #272727;padding:0 var(--edge)}
+    #profile-tabs button {display:grid;justify-items:center;flex:1;padding:10px 0 12px;gap:7px;color:#999;font-size:11px;border-bottom:2px solid transparent}
+    #profile-tabs button[aria-pressed=true] {border-color:white;color:white}
+    #profile-results {padding:20px var(--edge)}
+    .profile-films {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(29%,128px),1fr));gap:18px 10px}
+    .profile-films button {display:flex;flex-direction:column;gap:5px;text-align:left;font-size:12px;padding:0}
+    .profile-films img {width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:7px;background:#222}
+    .profile-films small,.pf-form p,.pf-empty {color:#aaa;line-height:1.55}
+    .pf-empty {display:grid;justify-items:center;gap:8px;text-align:center;padding:11vh 16px}
+    .pf-empty svg {width:42px;height:42px;margin-bottom:12px;color:#777}
+    .pf-empty b {font-size:18px;color:white}
+    .pf-form {margin:auto;max-width:460px;padding:calc(74px + env(safe-area-inset-top)) 24px}
+    .pf-form h2 {font:800 30px Manrope,sans-serif;letter-spacing:-1px}
+    .pf-form label {display:block;margin:20px 0}
+    .pf-form input:not([type=checkbox]) {display:block;border-radius:10px;border:1px solid #444;color:white;background:#181818;font-size:16px;width:100%;margin-top:8px;padding:13px}
+    .pf-form button:not(.primary) {margin:10px 16px 0 0;color:#a6e2bf;min-height:44px}
+    .pf-form input {accent-color:#99dab7}
     .trailer-sound.quiet {background:#fff;color:#111;border-color:#fff}
     @media(max-width:650px) {
       .trailer-countdown {left:16px;top:calc(105px + env(safe-area-inset-top,0px))}
