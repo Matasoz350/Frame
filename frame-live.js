@@ -31,12 +31,32 @@
     for(let i=0;i<data.length;i+=8192) str+=String.fromCharCode(...data.slice(i,i+8192));
     return btoa(str);
   }
-  function newCode() {
-    return encode64(crypto.getRandomValues(new Uint8Array(24))).replaceAll("+","-").replaceAll("/","_");
+  const unavailable="Accounts are offline. Please try again later.";
+  const invalidLogin="Check your username and password.";
+  const hex = data=>Array.from(new Uint8Array(data),b=>b.toString(16).padStart(2,"0")).join("");
+  async function credentials(name,password,create) {
+    if(!/^[a-zA-Z0-9_.-]{3,28}$/.test(name)) throw Error("Use 3–28 letters, numbers, dots, underscores or hyphens.");
+    if(create && [...password].length<15) throw Error("Use at least 15 characters for your password.");
+    const id=hex(await crypto.subtle.digest("SHA-256",bytes.encode("Frame/v2/"+name.toLowerCase())));
+    const url=profileURL.replace(/v1$/,"v2/"+id);
+    let salt;
+    if(create) salt=hex(crypto.getRandomValues(new Uint8Array(16)));
+    else {
+      const res=await fetch(url+"/salt",{credentials:"omit",redirect:"error",cache:"no-store",signal:AbortSignal.timeout(15000)}).catch(()=>null);
+      if(res?.status===404) throw Error(invalidLogin);
+      if(!res?.ok) throw Error(unavailable);
+      salt=(await res.json()).salt;
+      if(!/^[a-f0-9]{32}$/.test(salt)) throw Error(unavailable);
+    }
+    const key=await crypto.subtle.importKey("raw",bytes.encode(password.normalize("NFC")),"PBKDF2",false,["deriveBits"]);
+    const bits=await crypto.subtle.deriveBits({name:"PBKDF2",salt:bytes.encode(id+":"+salt),iterations:600000,hash:"SHA-256"},key,256);
+    return {id,salt,secret:hex(bits)};
   }
   async function exchange(code, revision, value) {
-    if (!/^[\w-]{32}$/.test(code)) throw Error("Enter your 32-character Frame sign-in code.");
-    const derive = purpose => crypto.subtle.digest("SHA-256",bytes.encode("Frame/v1/"+purpose+"/"+code));
+    const legacy=typeof code==="string";
+    if(legacy && !/^[\w-]{32}$/.test(code)) throw Error("Check your old sign-in code.");
+    const url=legacy?profileURL:profileURL.replace(/v1$/,"v2/"+code.id);
+    const derive = purpose => crypto.subtle.digest("SHA-256",bytes.encode("Frame/"+(legacy?"v1/":"v2/")+purpose+"/"+(legacy?code:code.secret)));
     const key = await crypto.subtle.importKey("raw",await derive("privacy"),"AES-GCM",false,["encrypt","decrypt"]);
     const token = Array.from(new Uint8Array(await derive("access")),b=>b.toString(16).padStart(2,"0")).join("");
     const options = {headers:{Authorization:"Bearer "+token},credentials:"omit",redirect:"error",cache:"no-store",
@@ -44,12 +64,15 @@
     if(value) {
       const iv = crypto.getRandomValues(new Uint8Array(12));
       const cipher = await crypto.subtle.encrypt({name:"AES-GCM",iv},key,bytes.encode(JSON.stringify(value)));
+      if(!legacy && revision===0) options.headers["X-Frame-Salt"]=code.salt;
       options.method = "PUT";
       options.headers["If-Match"] = String(revision);
       options.body = encode64(new Uint8Array([...iv,...new Uint8Array(cipher)]));
       if(options.body.length>1000000) throw Error("Collection too large to sync.");
     }
-    const res = await fetch(profileURL,options).catch(()=>null);
+    const res = await fetch(url,options).catch(()=>null);
+    if(res?.status===429) throw Error("Too many attempts. Try again in a minute.");
+    if(res?.status===401) throw Error(invalidLogin);
     if(res?.status===409) return null;
     if(res?.status===404 && !value) throw Error("Account unavailable. Check your code and try again.");
     if(!res?.ok) throw Error("Frame accounts are unavailable right now. Your guest lists stay on this device.");
@@ -96,7 +119,7 @@
   }
   function queueChanges() {
     if(!account) return;
-    account.pending = collection(account.base.name);
+    account.pending = {...account.base,...collection(account.base.name)};
     status("Saving…");
     cacheAccount();
     clearTimeout(syncTimer);
@@ -1371,7 +1394,8 @@
       '<div class="pf-cover"></div><div class="pf-head"><div><button id="pf-name">'+escapeHTML(name||"Sign in")+'</button>'+
       (account?'<button id="sync-status">'+escapeHTML(statusText)+'</button>':'<button id="pf-create">Create account</button>')+
       '</div><button id="pf-avatar" aria-label="'+(account?"Account settings":"Create account")+'">'+
-      (name?escapeHTML([...name][0].toUpperCase()):peopleNav.querySelector("svg").outerHTML)+'<span>'+(account?'⋯':'+')+'</span></button></div>'+
+      (name?escapeHTML([...name][0].toUpperCase()):peopleNav.querySelector("svg").outerHTML)+'<span><svg viewBox="0 0 16 16" aria-hidden="true">'+
+        (account?'<circle cx="3" cy="8" r="1.5"/><circle cx="8" cy="8" r="1.5"/><circle cx="13" cy="8" r="1.5"/>':'<path d="M8 2v12M2 8h12" stroke="currentColor" stroke-width="2.6"/>')+'</svg></span></button></div>'+
       '<div id="profile-tabs" role="group" aria-label="Collections">'+
       [icon("heart"),eyeIcon,peopleNav.querySelector("svg").outerHTML].map((svg,i)=>'<button>'+svg+["Watchlist","Watched","Favorite actors"][i]+'</button>').join("")+
       '</div><div id="profile-results"></div></section>';
@@ -1410,75 +1434,78 @@
     showProfile();
     syncAccount();
   };
-  function accountPage(create, fresh=false) {
+  function accountPage(create, migrate=false) {
     const signed=!!account;
+    const legacy=signed && typeof account.code==="string";
     const form=document.createElement("form");
     form.className="pf-form";
-    const title=signed?(fresh?"Save your sign-in code":"Your account"):create?"Create account":"Sign in";
+    const title=signed&&!migrate?"Your account":migrate?"Set a password":create?"Create account":"Sign in";
     form.innerHTML='<button type="button" class="pf-return">‹ &nbsp; Profile</button><h2>'+title+'</h2>'+
-      (signed?'<p>Anyone with this code can access your lists. Keep it private in a password manager. Lost codes cannot be recovered.</p>'+
-        '<label>Private sign-in code<input id="pf-code" readonly type="password"></label><button type="button" id="pf-show">Show code</button> <button type="button" id="pf-copy">Copy code</button>'+
-        '<button class="primary">Done</button><button type="button" id="pf-out">Sign out</button>':
-      (create?'<label>Username<input id="pf-input" maxlength="28" required autocomplete="nickname" placeholder="Choose a name"></label>'+
-        '<label>Profile picture (optional)<input id="pf-photo" type="file" accept="image/*"></label>'+
-        '<label><input id="pf-import" type="checkbox"> Copy guest lists into my account</label><p>We’ll create a private code for signing in on other devices. Save it somewhere safe.</p>':
-        '<label>Private sign-in code<input id="pf-input" type="password" required autocomplete="current-password" placeholder="Paste your Frame code"></label>')+
-      '<button class="primary">'+title+'</button><button type="button" id="pf-switch">'+(create?"Already have a code? Sign in":"Create account")+'</button>')+
+      (signed&&!migrate?'<p>'+escapeHTML(account.base.name)+'</p>'+
+        (legacy?'<button id="pf-upgrade" class="primary" type="button">Copy lists to a password account</button>':'')+
+        '<button type="button" id="pf-out">Sign out</button>':
+        '<label>Username<input id="pf-input" name="username" required maxlength="28" autocapitalize="none" spellcheck="false" autocorrect="off" autocomplete="username" placeholder="Username"></label>'+
+        '<label>Password<input id="pf-password" name="password" type="password" required maxlength="256" autocomplete="'+(create?"new-password":"current-password")+'" placeholder="'+(create?"At least 15 characters":"Password")+'"></label>'+
+        (create?'<p>Use 3–28 letters, numbers, dots, underscores or hyphens for your username. Save your password in a password manager. There’s no password reset.</p>'+
+          (migrate?'<p>Your current lists and picture will be copied. The old account stays separate.</p>':
+          '<label>Profile picture (optional)<input id="pf-photo" type="file" accept="image/*"></label>'+
+          '<label><input id="pf-import" type="checkbox"> Copy guest lists into my account</label>'+
+          '<details><summary>Import an older Frame account</summary><label>Old sign-in code<input id="pf-old" type="password" autocomplete="off"></label><p>This copies your old lists and photo instead of guest data.</p></details>'):"")+
+        '<button class="primary">'+title+'</button>'+
+        (migrate?"":'<button type="button" id="pf-switch">'+(create?"Already have an account? Sign in":"Create account")+'</button>'))+
       '<p role="status"></p>';
     contentPane.replaceChildren(form);
     contentPane.scrollTop=0;
     const msg=form.querySelector("[role=status]");
     $(".pf-return").onclick=showProfile;
-    if(signed) {
-      const input=$("#pf-code");
-      input.value=account.code;
-      $("#pf-show").onclick=e=>{
-        input.type=input.type==="password"?"text":"password";
-        e.currentTarget.textContent=input.type==="text"?"Hide code":"Show code";
-      };
-      $("#pf-copy").onclick=async()=>{
-        try {await navigator.clipboard.writeText(input.value);msg.textContent="Code copied.";}
-        catch {input.type="text";input.select();msg.textContent="Select Copy to save your code.";}
-      };
+    if(signed&&!migrate) {
+      if(legacy) $("#pf-upgrade").onclick=()=>accountPage(true,true);
       $("#pf-out").onclick=async()=>{
         if(account.pending) await syncAccount();
         if(account.pending) {msg.textContent="Your changes haven’t synced. Try again when online.";return;}
-        if(!confirm("Sign out? You’ll need your private code to sign in again.")) return;
+        if(!confirm(legacy?"You’ll need your old code to import this account later. Sign out?":"Sign out of Frame?")) return;
         sessionStorage.removeItem(sessionKey);
         location.reload();
       };
-      form.onsubmit=e=>{e.preventDefault();showProfile();};
       return;
     }
-    $("#pf-switch").onclick=()=>accountPage(!create);
+    if(migrate) $("#pf-input").value=account.base.name;
+    else $("#pf-switch").onclick=()=>accountPage(!create);
     form.onsubmit=async e=>{
       e.preventDefault();
       const value=$("#pf-input").value.trim();
-      if(!value||!ready) {msg.textContent=ready?"Enter a name or code.":"Wait for the film catalog to finish loading.";return;}
+      const password=$("#pf-password").value;
+      const oldCode=$("#pf-old")?.value.trim();
+      const includeGuest=$("#pf-import")?.checked;
+      const file=$("#pf-photo")?.files[0];
+      if(!ready) {msg.textContent="Wait for the film catalog to finish loading.";return;}
       form.querySelectorAll("button,input").forEach(el=>el.disabled=true);
-      msg.textContent="Connecting…";
+      msg.textContent=create?"Creating account…":"Signing in…";
       try {
+        const code=await credentials(value,password,create);
         let user;
         if(create) {
-          const code=newCode();
-          const base=$("#pf-import").checked?collection(value):{name:value,saved:[],watched:[],actors:[]};
-          base.photo=await thumbnail($("#pf-photo").files[0]);
+          let base;
+          if(migrate) base={...account.pending||account.base,name:value};
+          else if(oldCode) base={...(await exchange(oldCode)).base,name:value};
+          else {
+            base=includeGuest?collection(value):{name:value,saved:[],watched:[],actors:[]};
+            base.photo=await thumbnail(file);
+          }
           const revision=await exchange(code,0,base);
-          if(!revision) throw Error("Please try again.");
+          if(!revision) throw Error("That username is already taken. Try another one.");
           user={code,base,revision};
-        } else user=await exchange(value);
+        } else user=await exchange(code);
+        if(!form.isConnected || !filmDialog.open) return;
+        form.reset();
         enterAccount(user);
-        if(form.isConnected && filmDialog.open) {
-          if(create) accountPage(false,true);
-          else showProfile();
-        }
+        showProfile();
       } catch(err) {
         msg.textContent=err.message;
         form.querySelectorAll("button,input").forEach(el=>el.disabled=false);
       }
     };
   }
-
   async function loadActors() {
     drawLikes();
     const missing = [...favoriteActors].filter(k=>/^\d+$/.test(k) && !actors.get(k)?.name);
@@ -2750,7 +2777,8 @@
       background:linear-gradient(145deg,#303435,#101011);border:1px solid #ffffff44;font:700 33px Manrope,sans-serif;color:white}
     #pf-avatar img {position:absolute;inset:0;width:100%;border-radius:50%}
     #pf-avatar svg {height:42%;width:42%;color:#bbb}
-    #pf-avatar span {position:absolute;right:0;bottom:0;background:#99dab7;color:#091c15;border:3px solid #080808;border-radius:50%;width:29px;height:29px;text-align:center;font:600 20px/23px sans-serif}
+    #pf-avatar span {position:absolute;right:0;bottom:0;background:#99dab7;color:#091c15;border:3px solid #080808;border-radius:50%;width:29px;height:29px;display:grid;place-items:center}
+    #pf-avatar span svg {width:16px;height:16px;fill:currentColor;color:inherit}
     #profile-tabs {display:flex;border-bottom:1px solid #272727;padding:0 var(--edge)}
     #profile-tabs button {display:grid;justify-items:center;flex:1;padding:10px 0 12px;gap:7px;color:#999;font-size:11px;border-bottom:2px solid transparent}
     #profile-tabs button[aria-pressed=true] {border-color:white;color:white}
