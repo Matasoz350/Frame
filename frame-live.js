@@ -36,7 +36,7 @@
   const hex = data=>Array.from(new Uint8Array(data),b=>b.toString(16).padStart(2,"0")).join("");
   async function credentials(name,password,create) {
     if(!/^[a-zA-Z0-9_.-]{3,28}$/.test(name)) throw Error("Use 3–28 letters, numbers, dots, underscores or hyphens.");
-    if(create && [...password].length<15) throw Error("Use at least 15 characters for your password.");
+    if(create && [...password].length<9) throw Error("Use at least 9 characters for your password.");
     const id=hex(await crypto.subtle.digest("SHA-256",bytes.encode("Frame/v2/"+name.toLowerCase())));
     const url=profileURL.replace(/v1$/,"v2/"+id);
     let salt;
@@ -304,8 +304,8 @@
     return `<button class="${details ? "primary watched-details" : "action"}"
       data-watched="${movie.id}" aria-pressed="${checked}"
       aria-label="${checked ? "Unmark watched" : "Mark watched"}: ${escapeHTML(movie.title)}">
-      ${details ? eyeIcon : '<span class="action-circle">' + eyeIcon + '</span>'}
-      <span>${checked ? "Watched ✓" : "Watched"}</span>
+      ${details ? (checked ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg>' : eyeIcon) : '<span class="action-circle">' + eyeIcon + '</span>'}
+      <span>${checked && !details ? "Watched ✓" : "Watched"}</span>
     </button>`;
   }
 
@@ -1445,10 +1445,10 @@
         (legacy?'<button id="pf-upgrade" class="primary" type="button">Copy lists to a password account</button>':'')+
         '<button type="button" id="pf-out">Sign out</button>':
         '<label>Username<input id="pf-input" name="username" required maxlength="28" autocapitalize="none" spellcheck="false" autocorrect="off" autocomplete="username" placeholder="Username"></label>'+
-        '<label>Password<input id="pf-password" name="password" type="password" required maxlength="256" autocomplete="'+(create?"new-password":"current-password")+'" placeholder="'+(create?"At least 15 characters":"Password")+'"></label>'+
+        '<label>Password<input id="pf-password" minlength="9" name="password" type="password" required maxlength="256" autocomplete="'+(create?"new-password":"current-password")+'" placeholder="'+(create?"At least 9 characters":"Password")+'"></label>'+
         (create?'<p>Use 3–28 letters, numbers, dots, underscores or hyphens for your username. Save your password in a password manager. There’s no password reset.</p>'+
           (migrate?'<p>Your current lists and picture will be copied. The old account stays separate.</p>':
-          '<label>Profile picture (optional)<input id="pf-photo" type="file" accept="image/*"></label>'+
+          '<label class="pf-picker"><input id="pf-photo" type="file" accept="image/*"><span class="pf-preview">'+peopleNav.querySelector("svg").outerHTML+'</span><span>Profile picture<small>Optional</small></span></label>'+
           '<label><input id="pf-import" type="checkbox"> Copy guest lists into my account</label>'+
           '<details><summary>Import an older Frame account</summary><label>Old sign-in code<input id="pf-old" type="password" autocomplete="off"></label><p>This copies your old lists and photo instead of guest data.</p></details>'):"")+
         '<button class="primary">'+title+'</button>'+
@@ -1469,6 +1469,30 @@
       };
       return;
     }
+    const picker=form.querySelector("#pf-photo");
+    let picture="";
+    if(picker) picker.onchange=async()=>{
+      const file=picker.files[0];
+      const preview=form.querySelector(".pf-preview");
+      const note=form.querySelector(".pf-picker small");
+      picture="";
+      msg.textContent="";
+      preview.innerHTML=peopleNav.querySelector("svg").outerHTML;
+      note.textContent=file?"Loading…":"Optional";
+      if(!file) return;
+      try {
+        const src=await thumbnail(file);
+        if(file!==picker.files[0]) return;
+        picture=src;
+        preview.replaceChildren(photoElement(src));
+        note.textContent="Tap to change";
+      } catch {
+        if(file!==picker.files[0]) return;
+        picker.value="";
+        note.textContent="Optional";
+        msg.textContent="Choose a valid picture under 12 MB.";
+      }
+    };
     if(migrate) $("#pf-input").value=account.base.name;
     else $("#pf-switch").onclick=()=>accountPage(!create);
     form.onsubmit=async e=>{
@@ -1477,7 +1501,7 @@
       const password=$("#pf-password").value;
       const oldCode=$("#pf-old")?.value.trim();
       const includeGuest=$("#pf-import")?.checked;
-      const file=$("#pf-photo")?.files[0];
+      if(picker?.files.length && !picture) {msg.textContent="Please wait for the picture to load.";return;}
       if(!ready) {msg.textContent="Wait for the film catalog to finish loading.";return;}
       form.querySelectorAll("button,input").forEach(el=>el.disabled=true);
       msg.textContent=create?"Creating account…":"Signing in…";
@@ -1490,7 +1514,7 @@
           else if(oldCode) base={...(await exchange(oldCode)).base,name:value};
           else {
             base=includeGuest?collection(value):{name:value,saved:[],watched:[],actors:[]};
-            base.photo=await thumbnail(file);
+            base.photo=picture;
           }
           const revision=await exchange(code,0,base);
           if(!revision) throw Error("That username is already taken. Try another one.");
@@ -2283,14 +2307,13 @@
     else $("#restart-button").before(button);
 
     function display(muted) {
-      const label = session.blocked ? "Play trailer" : muted ? "Tap for sound" : "Mute";
+      const label = muted ? "Tap for sound" : "Mute";
       if (button.title === label) return;
       button.title = label;
       button.setAttribute("aria-label", label);
-      button.classList.toggle("quiet", muted || !!session.blocked);
+      button.classList.toggle("quiet", muted);
       const waves = muted ? "M16 10l5 5m0-5-5 5" : "M16 9a5 5 0 0 1 0 6m3-9a9 9 0 0 1 0 12";
       button.innerHTML = speaker + '<path d="' + waves + '"/></svg>';
-      if (session.blocked) button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6 3l15 9-15 9Z"/></svg>';
     }
 
     session.setSound = enabled => {
@@ -2301,21 +2324,13 @@
       } else {
         player.mute();
       }
-      display(!enabled);
+      display(session.muted);
     };
     button.onclick = () => {
       if (!valid()) return;
-      if (session.blocked) {
-        session.triedAudio = true;
-        session.blocked = false;
-        session.setSound(soundWanted);
-        player.playVideo();
-        return;
-      }
       session.triedAudio = true;
       soundWanted = session.muted;
       write("trailer-sound", soundWanted);
-      session.blocked = false;
       session.setSound(soundWanted);
       // Some browsers require unMute and playVideo to run inside the same tap.
       if (soundWanted) player.playVideo();
@@ -2323,7 +2338,7 @@
     session.setSound(false);
     // YouTube can change volume independently, including from its details controls.
     session.soundCheck = setInterval(() => {
-      if (!valid() || session.blocked || player.getPlayerState() !== 1) return;
+      if (!valid() || player.getPlayerState() !== 1) return;
       session.muted = player.isMuted() || player.getVolume() === 0;
       display(session.muted);
     }, 500);
@@ -2381,26 +2396,34 @@
         events: {
           onReady({target}) {
             if (!valid()) return;
+            const iframe=target.getIframe?.();
+            if(iframe && !iframe.allow.includes("autoplay")) iframe.allow+="; autoplay";
             target.mute();
             session.begin = () => {
               setupSound(session, host, target, valid);
+              // A blocked sound request may deliver several events for one attempt.
+              // Coalesce them and wait for the muted player to settle.
+              let retries=0, retryPending=false;
+              const ios = typeof navigator !== "undefined" &&
+                (/iPhone|iPad|iPod/.test(navigator.userAgent) ||
+                 (navigator.platform==="MacIntel" && navigator.maxTouchPoints>1));
               session.retry = () => {
-                if (!valid() || session.blocked) return;
+                if (!valid() || retryPending) return;
                 clearTimeout(session.audioTimeout);
-                if (!session.retried) {
-                  session.retried = true;
-                  session.setSound(false);
-                  session.audioTimeout = setTimeout(check, 2200);
+                if (retries>=2) return fail();
+                retryPending=true;
+                session.triedAudio=true;
+                session.setSound(false);
+                session.audioTimeout=setTimeout(()=>{
+                  if(!valid()) return;
+                  retries++;
+                  session.audioTimeout=setTimeout(check,1800);
                   target.playVideo();
-                } else {
-                  clearTimeout(session.timeout);
-                  session.loading?.remove();
-                  session.blocked = true;
-                  session.setSound(false);
-                }
+                },retries ? 500 : 120);
               };
               function check() {
                 if(!valid()) return;
+                retryPending=false;
                 const state=target.getPlayerState();
                 if(state===1) session.started();
                 else if(state!==3) session.retry();
@@ -2409,15 +2432,15 @@
               session.started = () => {
                 clearTimeout(session.timeout);
                 clearTimeout(session.audioTimeout);
+                retryPending=false;
                 session.loading?.remove();
-                session.blocked = false;
                 layer.classList.add("playing");
                 if (detail) host.classList.add("ready");
-                if(!session.triedAudio && !session.retried && soundWanted) {
+                // Unmuting without a gesture can immediately pause inline video on iOS.
+                if(!session.triedAudio && soundWanted && !ios) {
                   session.triedAudio=true;
-                  session.setSound(true);
                   session.audioTimeout=setTimeout(check,900);
-                  target.playVideo();
+                  session.setSound(true);
                 }
               };
               session.audioTimeout = setTimeout(check,1500);
@@ -2677,7 +2700,7 @@
     .film-intro .metadata {text-shadow:none;gap:5px}
     .film-body {margin:0 var(--edge)}
     .film-actions {display:flex;gap:8px;align-items:center;margin:22px 0 18px;flex-wrap:wrap}
-    .film-actions button {display:inline-flex;gap:7px;align-items:center;justify-content:center;
+    .film-actions button {white-space:nowrap;display:inline-flex;gap:7px;align-items:center;justify-content:center;
       width:auto;margin:0;min-height:40px;padding:8px 14px;font-size:13px;font-weight:600;
       color:#eee;border-radius:22px;border:1px solid #ffffff20;background:#202021}
     .film-actions svg {width:18px;height:18px}
@@ -2717,7 +2740,7 @@
     .film-footer a {text-decoration:none;color:#ccc}
     @media(max-width:650px) {
       .film-actions {gap:5px}
-      .film-actions button {flex:1;padding:8px 5px;gap:4px;font-size:11px}
+      .film-actions button {flex:1 0 auto;padding:8px 5px;gap:4px;font-size:11px}
       .film-actions svg {width:15px;height:15px}
       .cast-strip:not(.expanded) {margin-right:-17px;padding-right:17px;scrollbar-width:none}
       .film-intro .runtime {margin-left:0}
@@ -2793,7 +2816,14 @@
     .pf-form {margin:auto;max-width:460px;padding:calc(74px + env(safe-area-inset-top)) 24px}
     .pf-form h2 {font:800 30px Manrope,sans-serif;letter-spacing:-1px}
     .pf-form label {display:block;margin:20px 0}
-    .pf-form input:not([type=checkbox]) {display:block;border-radius:10px;border:1px solid #444;color:white;background:#181818;font-size:16px;width:100%;margin-top:8px;padding:13px}
+    .pf-form label.pf-picker {display:flex;align-items:center;gap:14px;cursor:pointer;position:relative;width:fit-content}
+    .pf-picker input {position:absolute;width:1px;height:1px;opacity:0}
+    .pf-picker:focus-within .pf-preview {outline:2px solid #99dab7;outline-offset:3px}
+    .pf-preview {display:grid;place-items:center;width:58px;height:58px;border:1px solid #ffffff38;background:#222;border-radius:50%;overflow:hidden}
+    .pf-preview svg {width:27px;height:27px;color:#ddd}
+    .pf-preview img {width:100%;height:100%;object-fit:cover}
+    .pf-picker small {display:block;margin-top:3px;color:#aaa}
+    .pf-form input:not([type=checkbox]):not([type=file]) {display:block;border-radius:10px;border:1px solid #444;color:white;background:#181818;font-size:16px;width:100%;margin-top:8px;padding:13px}
     .pf-form button:not(.primary) {margin:10px 16px 0 0;color:#a6e2bf;min-height:44px}
     .pf-form input {accent-color:#99dab7}
     .trailer-sound.quiet {background:#fff;color:#111;border-color:#fff}
