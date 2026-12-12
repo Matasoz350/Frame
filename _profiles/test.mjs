@@ -13,7 +13,7 @@ const env={PROFILES:{idFromName:s=>s,get(id){
 }}};
 const fetch=async(url,options)=>{
  const req=new Request(url,options);
- if(options.body)req.headers.set('Content-Length',String(options.body.length));
+
  return worker.fetch(req,env);
 };
 const js=fs.readFileSync(new URL("../frame-live.js",import.meta.url),"utf8");

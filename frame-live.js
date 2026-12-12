@@ -75,7 +75,9 @@
     if(res?.status===401) throw Error(invalidLogin);
     if(res?.status===409) return null;
     if(res?.status===404 && !value) throw Error("Account unavailable. Check your code and try again.");
-    if(!res?.ok) throw Error("Frame accounts are unavailable right now. Your guest lists stay on this device.");
+    if(!res) throw Error("Can’t reach the Frame account server. Your guest lists are safe on this device.");
+    if(res.status===413) throw Error("This collection is too large. Try creating your account without importing guest lists.");
+    if(!res.ok) throw Error("Account server error ("+res.status+"). Your guest lists are safe on this device.");
     const row = await res.json();
     if(!Number.isSafeInteger(row.revision)) throw Error("Invalid sync response.");
     if(value) return row.revision;
@@ -2400,6 +2402,8 @@
             if(iframe && !iframe.allow.includes("autoplay")) iframe.allow+="; autoplay";
             target.mute();
             session.begin = () => {
+              // Reveal the inline frame before asking WebKit to start playback.
+              layer.classList.add("starting");
               setupSound(session, host, target, valid);
               // A blocked sound request may deliver several events for one attempt.
               // Coalesce them and wait for the muted player to settle.
@@ -2408,9 +2412,18 @@
                 (/iPhone|iPad|iPod/.test(navigator.userAgent) ||
                  (navigator.platform==="MacIntel" && navigator.maxTouchPoints>1));
               session.retry = () => {
-                if (!valid() || retryPending) return;
+                if (!valid() || retryPending || session.awaitingTap) return;
                 clearTimeout(session.audioTimeout);
-                if (retries>=2) return fail();
+                if (retries>=2) {
+                  if(detail) return fail();
+                  clearTimeout(session.timeout);
+                  session.awaitingTap=true;
+                  layer.classList.remove("starting","playing");
+                  session.sound.hidden=true;
+                  session.loading.textContent="Autoplay blocked · Tap the poster";
+                  host.append(session.loading);
+                  return;
+                }
                 retryPending=true;
                 session.triedAudio=true;
                 session.setSound(false);
@@ -2420,6 +2433,17 @@
                   session.audioTimeout=setTimeout(check,1800);
                   target.playVideo();
                 },retries ? 500 : 120);
+              };
+              session.resume=()=>{
+                if(!valid() || !session.awaitingTap) return;
+                session.awaitingTap=false;
+                session.loading.textContent="Starting trailer…";
+                session.sound.hidden=false;
+                layer.classList.add("starting");
+                session.setSound(false);
+                session.timeout=setTimeout(fail,12000);
+                session.audioTimeout=setTimeout(check,1800);
+                target.playVideo();
               };
               function check() {
                 if(!valid()) return;
@@ -2433,7 +2457,10 @@
                 clearTimeout(session.timeout);
                 clearTimeout(session.audioTimeout);
                 retryPending=false;
+                session.awaitingTap=false;
+                session.sound.hidden=false;
                 session.loading?.remove();
+                layer.classList.remove("starting");
                 layer.classList.add("playing");
                 if (detail) host.classList.add("ready");
                 // Unmuting without a gesture can immediately pause inline video on iOS.
@@ -2443,8 +2470,14 @@
                   session.setSound(true);
                 }
               };
-              session.audioTimeout = setTimeout(check,1500);
-              target.playVideo();
+              const startInline=()=>{
+                if(!valid()) return;
+                session.audioTimeout=setTimeout(check,1500);
+                target.playVideo();
+              };
+              if(ios && !session.manual && typeof requestAnimationFrame==="function") {
+                requestAnimationFrame(()=>requestAnimationFrame(startInline));
+              } else startInline();
             };
             if (!session.preparing) session.begin();
           },
@@ -2578,7 +2611,10 @@
   for (const type of ["pointerup", "pointercancel", "blur"]) window.addEventListener(type, cancelHold);
   feed.addEventListener("click", e => {
     if (e.target.closest("button,a") || ignoreRelease) return;
-    if (playback && !playback.preparing && currentCard?.contains(e.target)) stopTrailer();
+    if (playback && !playback.preparing && currentCard?.contains(e.target)) {
+      if(playback.awaitingTap) playback.resume();
+      else stopTrailer();
+    }
   });
   feed.addEventListener("scroll", syncTrailer, {passive: true});
   new MutationObserver(syncTrailer).observe(feed, {childList: true, attributes: true, attributeFilter: ["hidden"]});
@@ -2668,6 +2704,7 @@
       pointer-events:none;
       transition:opacity .5s ease;
     }
+    .feed-player.starting {opacity:.55;transition:opacity .2s ease}
     .feed-player.playing {opacity:1}
     .feed-player iframe {height:min(100%,56.25vw)}
     .detail-player {aspect-ratio:16/9;margin-top:12px}

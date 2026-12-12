@@ -12,6 +12,9 @@ const validSalt = /^[a-f0-9]{32}$/;
 export default {
   async fetch(req, env) {
     const path = new URL(req.url).pathname;
+    if(path==="/" || path==="/health") {
+      return reply(env.PROFILES?200:503,{service:"Frame profiles",version:2,configured:!!env.PROFILES});
+    }
     const match = named.exec(path);
     if (!match && path !== '/v1') return reply(404);
     if (req.method === 'OPTIONS') return reply(200);
@@ -49,8 +52,21 @@ export class Profile {
       if (!req.headers.has('If-Match') || !Number.isSafeInteger(expected) || expected<0) return reply(400);
       if (match && create && !validSalt.test(salt)) return reply(400);
       const size=Number(req.headers.get('Content-Length'));
-      if (!size || size>1000000) return reply(413);
-      data=await req.text();
+      if (size>1000000) return reply(413);
+      if (!req.body) return reply(400);
+      // Some HTTP transports omit Content-Length. Enforce the limit on the stream.
+      const reader=req.body.getReader();
+      const decoder=new TextDecoder();
+      let length=0;
+      data="";
+      while(true) {
+        const {done,value}=await reader.read();
+        if(done) break;
+        length+=value.byteLength;
+        if(length>1000000) { await reader.cancel(); return reply(413); }
+        data+=decoder.decode(value,{stream:true});
+      }
+      data+=decoder.decode();
       if (!/^[A-Za-z0-9+/]{40,}={0,2}$/.test(data)) return reply(400);
     }
     const result=await this.store.transaction(async tx=>{
