@@ -60,3 +60,16 @@ for(const m of stores.values()) {
   assert(!serialized.includes(code.secret));
 }
 console.log("Passed second device, duplicate registration, invalid input, wrong password, throttling, legacy import");
+
+// A photo change and a list edit from different devices should both survive.
+const photoLogin=await credentials("photo.test",password,true);
+assert.equal(await exchange(photoLogin,0,first),1);
+const newPhoto="data:image/jpeg;base64,"+"b".repeat(24000);
+const updated=mergeLists(first,{...first,photo:newPhoto},second);
+assert.deepEqual(updated.saved,second.saved);
+assert.equal(updated.photo,newPhoto);
+assert.equal(mergeLists(first,second,updated).photo,newPhoto);
+assert.equal(await exchange(photoLogin,1,updated),2);
+const secondLogin=await credentials("photo.test",password,false);
+assert.deepEqual((await exchange(secondLogin)).base,updated);
+console.log("Passed profile picture update, list merge and second login");

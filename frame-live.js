@@ -206,9 +206,12 @@
     loginId=null;
     notifyLoginChange("signed-out");
   }
-  function queueChanges() {
+  function queueChanges(photo) {
     if(!account) return;
-    account.pending = {...account.base,...collection(account.base.name)};
+    const current=account.pending || account.base;
+    account.pending = typeof photo==="string"
+      ? {...current,photo}
+      : {...current,...collection(current.name)};
     status("Saving…");
     cacheAccount();
     clearTimeout(syncTimer);
@@ -217,6 +220,7 @@
   // Apply local additions and removals to the latest revision, preserving other devices' changes.
   function mergeLists(base,local,remote) {
     const out = {...remote};
+    if(local.photo!==base.photo) out.photo=local.photo;
     for(const group of groups) {
       const rows = new Map(remote[group].map(m=>[m.id,m]));
       const before = new Set(base[group].map(m=>m.id));
@@ -1468,7 +1472,19 @@
       '<p class="people-empty">Tap the heart on a cast portrait to keep your favorite actors here.</p>';
   }
   let selectedList=0;
+  function currentPicture() {
+    return account?.pending?.photo ?? account?.base.photo ?? "";
+  }
   function drawCollection() {
+    const avatar=$("#pf-avatar");
+    if(avatar && account) {
+      const photo=currentPicture();
+      const existing=avatar.querySelector("img");
+      if(existing?.getAttribute("src")!==photo) {
+        existing?.remove();
+        if(photo) avatar.prepend(photoElement(photo));
+      }
+    }
     const box=$("#profile-results");
     if(!box) return;
     $$("#profile-tabs button").forEach((el,i)=>el.setAttribute("aria-pressed",String(i===selectedList)));
@@ -1491,16 +1507,15 @@
     contentPane.innerHTML='<section class="people frame-profile">'+
       '<div class="pf-cover"></div><div class="pf-head"><div><button id="pf-name">'+escapeHTML(name||"Sign in")+'</button>'+
       (account?'<button id="sync-status">'+escapeHTML(statusText)+'</button>':'<button id="pf-create">Create account</button>')+
-      '</div><button id="pf-avatar" aria-label="'+(account?"Account settings":"Create account")+'">'+
+      '</div><button id="pf-avatar" aria-label="'+(account?"Change profile picture":"Create account")+'">'+
       (name?escapeHTML([...name][0].toUpperCase()):peopleNav.querySelector("svg").outerHTML)+'<span><svg viewBox="0 0 16 16" aria-hidden="true">'+
-        (account?'<circle cx="3" cy="8" r="1.5"/><circle cx="8" cy="8" r="1.5"/><circle cx="13" cy="8" r="1.5"/>':'<path d="M8 2v12M2 8h12" stroke="currentColor" stroke-width="2.6"/>')+'</svg></span></button></div>'+
+        (account?'<path d="M2 5h3l1.5-2h3L11 5h3v8H2Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="8" cy="8.7" r="2.3" fill="none" stroke="currentColor" stroke-width="1.4"/>':'<path d="M8 2v12M2 8h12" stroke="currentColor" stroke-width="2.6"/>')+'</svg></span></button></div>'+
       '<div id="profile-tabs" role="group" aria-label="Collections">'+
       [icon("heart"),eyeIcon,peopleNav.querySelector("svg").outerHTML].map((svg,i)=>'<button>'+svg+["Watchlist","Watched","Favorite actors"][i]+'</button>').join("")+
       '</div><div id="profile-results"></div></section>';
     if(cover && cover.startsWith("https://image.tmdb.org/")) $(".pf-cover").style.backgroundImage='url("'+cover+'")';
-    if(account?.base.photo) $("#pf-avatar").prepend(photoElement(account.base.photo));
     $("#pf-name").onclick=()=>accountPage(false);
-    $("#pf-avatar").onclick=()=>accountPage(true);
+    $("#pf-avatar").onclick=()=>account ? editPicture() : accountPage(true);
     if(!account) $("#pf-create").onclick=()=>accountPage(true);
     else $("#sync-status").onclick=syncAccount;
     $$("#profile-tabs button").forEach((el,i)=>el.onclick=()=>{selectedList=i;drawCollection();});
@@ -1533,6 +1548,53 @@
     showProfile();
     syncAccount();
   };
+  function editPicture() {
+    const user=account;
+    const original=currentPicture();
+    const form=document.createElement("form");
+    form.className="pf-form pf-editor";
+    form.innerHTML='<button type="button" class="pf-return">‹ &nbsp; Profile</button><h2>Profile picture</h2>'+
+      '<label class="pf-picker"><input id="pf-photo" type="file" accept="image/*"><span class="pf-preview"></span><span>Choose a photo</span></label>'+
+      '<p role="status"></p><button class="primary" type="submit" disabled>Save picture</button>'+
+      '<button type="button" class="pf-cancel">Cancel</button>';
+    contentPane.replaceChildren(form);
+    contentPane.scrollTop=0;
+    const picker=form.querySelector("input"), preview=form.querySelector(".pf-preview");
+    const save=form.querySelector(".primary"), message=form.querySelector("p");
+    const close=()=>{showProfile();$("#pf-avatar").focus();};
+    form.querySelector(".pf-return").onclick=close;
+    form.querySelector(".pf-cancel").onclick=close;
+    let photo=original;
+    if(photo) preview.append(photoElement(photo));
+    else preview.innerHTML=peopleNav.querySelector("svg").outerHTML;
+    picker.onchange=async()=>{
+      const file=picker.files[0];
+      if(!file) return;
+      save.disabled=true;
+      message.textContent="Preparing preview…";
+      try {
+        const next=await thumbnail(file);
+        if(file!==picker.files[0]) return;
+        photo=next;
+        preview.replaceChildren(photoElement(photo));
+        message.textContent="";
+        save.disabled=photo===original;
+      } catch {
+        if(file!==picker.files[0]) return;
+        picker.value="";
+        message.textContent="Choose a valid photo under 12 MB.";
+        save.disabled=photo===original;
+      }
+    };
+    form.onsubmit=async event=>{
+      event.preventDefault();
+      if(save.disabled || user!==account || !photo) return;
+      save.disabled=picker.disabled=true;
+      queueChanges(photo);
+      await writes;
+      if(form.isConnected && filmDialog.open) close();
+    };
+  }
   function accountPage(create, migrate=false) {
     const signed=!!account;
     const legacy=signed && typeof account.code==="string";
@@ -1540,7 +1602,7 @@
     form.className="pf-form";
     const title=signed&&!migrate?"Your account":migrate?"Set a password":create?"Create account":"Sign in";
     form.innerHTML='<button type="button" class="pf-return">‹ &nbsp; Profile</button><h2>'+title+'</h2>'+
-      (signed&&!migrate?'<p>'+escapeHTML(account.base.name)+'</p>'+
+      (signed&&!migrate?'<p>'+escapeHTML(account.base.name)+'</p><button type="button" id="pf-edit">Change profile picture</button><br>'+
         (legacy?'<button id="pf-upgrade" class="primary" type="button">Copy lists to a password account</button>':'')+
         '<button type="button" id="pf-out">Sign out</button>':
         '<label>Username<input id="pf-input" name="username" required maxlength="28" autocapitalize="none" spellcheck="false" autocorrect="off" autocomplete="username" placeholder="Username"></label>'+
@@ -1558,6 +1620,7 @@
     const msg=form.querySelector("[role=status]");
     $(".pf-return").onclick=showProfile;
     if(signed&&!migrate) {
+      $("#pf-edit").onclick=editPicture;
       if(legacy) $("#pf-upgrade").onclick=()=>accountPage(true,true);
       $("#pf-out").onclick=async()=>{
         if(account.pending) await syncAccount();
@@ -2953,6 +3016,13 @@
     .pf-form h2 {font:800 30px Manrope,sans-serif;letter-spacing:-1px}
     .pf-form label {display:block;margin:20px 0}
     .pf-form label.pf-picker {display:flex;align-items:center;gap:14px;cursor:pointer;position:relative;width:fit-content}
+    .pf-editor {text-align:center}
+    .pf-editor .pf-return {display:block}
+    .pf-editor label.pf-picker {flex-direction:column;margin:32px auto 16px;color:#a6e2bf;font-weight:600}
+    .pf-editor .pf-preview {width:min(52vw,208px);height:auto;aspect-ratio:1}
+    .pf-editor .pf-preview svg {width:40%;height:40%}
+    .pf-editor .primary:disabled {opacity:.4;cursor:default}
+    .pf-editor button.pf-cancel {margin-right:0;color:white}
     .pf-picker input {position:absolute;width:1px;height:1px;opacity:0}
     .pf-picker:focus-within .pf-preview {outline:2px solid #99dab7;outline-offset:3px}
     .pf-preview {display:grid;place-items:center;width:58px;height:58px;border:1px solid #ffffff38;background:#222;border-radius:50%;overflow:hidden}

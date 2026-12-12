@@ -26,7 +26,7 @@ assert.equal(row.key.extractable,false);
 assert(!JSON.stringify(row).includes(user.code.secret));
 const second=launch();
 assert.deepEqual(await second.restoreLogin(),user);
-user.pending={...user.base,watched:[{id:-3}]};
+user.pending={...user.base,photo:"data:image/jpeg;base64,YWJj",watched:[{id:-3}]};
 await second.save(user,false);
 const third=launch();
 assert.deepEqual(await third.restoreLogin(),user);
