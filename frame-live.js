@@ -176,8 +176,9 @@
     }
     rebuildWatchedAliases();
     const persisted = write("watched", [...watchedRecords.values()]);
+    const keepCard = view === "feed" && activeState;
     for (const state of states.values()) {
-      if (state.view !== "feed") continue;
+      if (state.view !== "feed" || (keepCard && state === activeState)) continue;
       const previousIndex = Math.max(0, state.items.findIndex(item =>
         item.id === state.anchor));
       state.items = state.items.filter(item => !isWatched(item));
@@ -185,9 +186,19 @@
         state.anchor = state.items[Math.min(previousIndex, state.items.length - 1)]?.id ?? null;
       }
     }
-    // Do not let the removed card overwrite the new feed anchor.
-    displayedState = null;
-    render();
+    if (keepCard) {
+      $("#watched-count").textContent = watchedRecords.size;
+      const card = feed.querySelector(`.movie[data-id="${id}"]`);
+      if (!removing && card) {
+        if ($("#details-dialog").open) $("#details-dialog").close();
+        const next = card.nextElementSibling;
+        if (next) feed.scrollTo({top: next.offsetTop,
+          behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth"});
+        if (!next?.matches(".movie")) loadMore(activeState);
+      }
+    } else {
+      render();
+    }
     document.querySelectorAll("[data-watched]").forEach(button => {
       const item = bank.get(Number(button.dataset.watched));
       if (item) button.outerHTML = watchedButton(item,
@@ -493,32 +504,18 @@
       });
     }
 
-    // Separate year searches reach beyond the first broad result pages.
-    const firstYear = appliedFilters.yearFrom || 1900;
-    const lastYear = Math.min(
-      appliedFilters.yearTo || new Date().getFullYear(),
-      new Date().getFullYear()
-    );
-
-    const years = [];
-    for (let year = firstYear; year <= lastYear; year++) years.push(year);
-
-    for (let index = years.length - 1; index > 0; index--) {
-      const other = Math.floor(Math.random() * (index + 1));
-      [years[index], years[other]] = [years[other], years[index]];
+    const lastYear = Math.min(appliedFilters.yearTo || +today.slice(0, 4), +today.slice(0, 4));
+    const firstYear = appliedFilters.yearFrom || 1870;
+    for (const [youngest, oldest] of [[0, 9], [10, 29], [30, 200]]) {
+      const from = Math.max(firstYear, lastYear - oldest);
+      const to = lastYear - youngest;
+      if (from > to) continue;
+      sources.push({path: "/discover", params: {
+        ...base, "primary_release_date.gte": from + "-01-01",
+        "primary_release_date.lte": to === +today.slice(0, 4) ? today : to + "-12-31",
+        sort_by: "popularity.desc"
+      }});
     }
-
-    for (const year of years) {
-      sources.push({
-        path: "/discover",
-        params: {
-          ...base,
-          primary_release_year: year,
-          sort_by: "popularity.desc"
-        }
-      });
-    }
-
     return sources;
   }
 
@@ -597,7 +594,29 @@
     }
   }
 
+  function recordVisible() {
+    if (view !== "feed" || !activeState || displayedState !== activeState ||
+        document.hidden || !$("#portrait-guard").hidden || !feed.clientHeight) return;
+    const items = activeState.items;
+    const at = Math.round(feed.scrollTop / feed.clientHeight);
+    if (!items[at]) return;
+    const before = activeState.visibleIndex ?? at;
+    let changed = false;
+    for (let i = Math.min(at, before); i <= Math.max(at, before); i++) {
+      if (!items[i]) continue;
+      (activeState.visited ||= new Set()).add(items[i].id);
+      for (const key of identityKeys(items[i])) {
+        if (!seen.has(key)) { seen.add(key); changed = true; }
+      }
+    }
+    activeState.visibleIndex = at;
+    if (changed) write("seen", [...seen]);
+  }
+
+  window.addEventListener("pagehide", recordVisible);
+
   function scheduleSeen() {
+    recordVisible();
     clearTimeout(seenTimer);
 
     if (view !== "feed" || !activeState || document.hidden) return;
@@ -622,8 +641,7 @@
       const movie = bank.get(Number(card.dataset.id));
       if (!movie) return;
 
-      identityKeys(movie).forEach(key => seen.add(key));
-      write("seen", [...seen]);
+
 
       activeState.anchor = movie.id;
       hydrateVisible(movie.id);
@@ -750,9 +768,11 @@
     try {
       // Bound each loading operation so restrictive filters cannot
       // cause an endless burst of requests.
+      const mix = state.mode === "picks" && !state.query;
+      const collected = [];
       let added = 0;
 
-      for (let attempt = 0; attempt < 5 && added < 12; attempt++) {
+      for (let attempt = 0; attempt < 6 && (added < 12 || (mix && attempt < 3)); attempt++) {
         const next = nextSource(state);
 
         if (!next) {
@@ -763,6 +783,7 @@
         const { source, key, cursor, persistent } = next;
         const page = cursor.page;
         const data = await api(source.path, { ...source.params, page });
+        if (!states.has(state.key) || states.get(state.key) !== state) return;
         const incoming = [];
 
         for (const raw of data.results || []) {
@@ -797,15 +818,39 @@
           source.cursor = nextCursor;
         }
 
-        const ordered = state.mode === "picks" && !state.query
-          ? rankMix(incoming)
-          : incoming;
-
-        state.items.push(...ordered);
-        added += ordered.length;
+        collected.push(...incoming);
+        added += incoming.length;
+        if (!mix) state.items.push(...incoming);
       }
 
-      paint(state);
+      if (mix) {
+        const sorted = rankMix(collected);
+        const year = new Date().getFullYear();
+        const eras = [[], [], []];
+        for (const movie of sorted) {
+          const age = year - Number(movie.year);
+          eras[age < 10 ? 0 : age < 30 ? 1 : 2].push(movie);
+        }
+        if (!appliedFilters.yearFrom && !appliedFilters.yearTo && eras[0].length + eras[1].length) {
+          eras[2] = eras[2].slice(0, Math.ceil((eras[0].length + eras[1].length) / 3));
+        }
+        while (eras.some(group => group.length)) {
+          for (const era of [0, 1, 0, 2, 1]) {
+            if (eras[era].length) state.items.push(eras[era].shift());
+          }
+        }
+      }
+      if (state === activeState && displayedState === state && view === "feed") {
+        const first = renderedCount;
+        const footer = feed.querySelector(".live-end");
+        footer?.insertAdjacentHTML("beforebegin", state.items.slice(first)
+          .map((movie, i) => movieCard(movie, first + i)).join(""));
+        renderedCount = state.items.length;
+        filteredMovies = state.items;
+        scheduleSeen();
+      } else {
+        paint(state);
+      }
     } catch (error) {
       state.error = error.message || "Could not load movies. Please retry.";
     } finally {
@@ -960,7 +1005,8 @@
     } else if (view === "feed") {
       // A saved movie disappears when returning to the feed.
       // Saving the visible card itself does not abruptly move the screen.
-      state.items = state.items.filter(movie => !isWatched(movie) && !isSavedMovie(movie));
+      state.items = state.items.filter(movie => !isWatched(movie) && !isSavedMovie(movie) &&
+        (!wasSeen(movie) || state.visited?.has(movie.id)));
 
       if (!state.items.some(movie => movie.id === state.anchor)) {
         state.anchor = state.items[0]?.id ?? null;
@@ -969,6 +1015,7 @@
 
     activeState = state;
     displayedState = null;
+    state.visibleIndex = null;
     paint(state);
 
     if (!state.items.length && state.more) loadMore(state);
@@ -979,6 +1026,7 @@
   };
 
   shuffleCatalog = function () {
+    recordVisible();
     rememberPosition();
     states.clear();
     activeState = null;
@@ -1101,6 +1149,7 @@
                    target="_blank" rel="noopener noreferrer">TMDB</a>`
               : ""}
           </div>
+          <div class="detail-trailer"></div>
           ${watchedButton(movie, true)}
           <button class="primary" id="details-save">
             ${savedMovies.has(id) ? "Remove from watchlist" : "Add to watchlist"}
@@ -1108,6 +1157,7 @@
         </div>
       `;
 
+      showDetailTrailer(movie, $(".detail-trailer"));
       $("#details-save").onclick = () => {
         saveMovie(id);
         $("#details-save").textContent = savedMovies.has(id)
@@ -1440,6 +1490,141 @@
 
     document.getElementById("restart-button").click();
   }, true);
+
+  const trailerCache = new Map();
+  async function trailerKeys(movie) {
+    const {imdbId} = await fullMovie(movie);
+    if (!/^tt\d+$/.test(imdbId || "")) return [];
+    if (!trailerCache.has(imdbId)) {
+      const result = fetch("https://v3-cinemeta.strem.io/meta/movie/" + imdbId + ".json", {signal:AbortSignal.timeout(10000)})
+        .then(async r => {
+          if (!r.ok) throw Error("Trailer lookup failed");
+          const {meta} = await r.json();
+          return (meta?.trailers || []).filter(t => t.type === "Trailer" && /^[\w-]{11}$/.test(t.source)).map(t => t.source);
+        }).catch(e => {trailerCache.delete(imdbId);throw e;});
+      trailerCache.set(imdbId,result);
+    }
+    return trailerCache.get(imdbId);
+  }
+  let apiReady;
+  function youtube() {
+    if (window.YT?.Player) return Promise.resolve(window.YT);
+    if (!apiReady) apiReady = new Promise((resolve,reject) => {
+      const script = document.createElement("script");
+      const fail = () => {clearTimeout(timer);script.remove();apiReady=null;reject(Error("Player unavailable"));};
+      const timer = setTimeout(fail,12000);
+      window.onYouTubeIframeAPIReady = () => {clearTimeout(timer);resolve(window.YT);};
+      script.onerror=fail;
+      script.src="https://www.youtube.com/iframe_api";
+      document.head.append(script);
+    });
+    return apiReady;
+  }
+
+  let playback, currentCard, autoTimer, hold;
+  function stopTrailer() {
+    clearTimeout(autoTimer);
+    const old = playback;
+    playback = null;
+    if (!old) return;
+    clearTimeout(old.timeout);
+    old.player?.destroy();
+    old.layer?.remove();
+  }
+  async function playTrailer(movie, host, detail, manual) {
+    stopTrailer();
+    const session = playback = {detail};
+    const valid = () => playback === session && host.isConnected && !document.hidden &&
+      (detail ? $("#details-dialog").open : currentCard === host && !$("#details-dialog").open);
+    const fail = () => {if (valid()) {stopTrailer();if (manual) toast("Trailer unavailable for this film.");}};
+    try {
+      const keys = await trailerKeys(movie);
+      if (!valid()) return;
+      if (!keys.length) return fail();
+      const YT = await youtube();
+      if (!valid()) return;
+      const layer = session.layer = document.createElement("div");
+      layer.className = detail ? "trailer-layer detail-player" : "trailer-layer feed-player";
+      const mount = document.createElement("div");
+      layer.append(mount);host.append(layer);
+      let index = 0;
+      session.timeout = setTimeout(fail,12000);
+      session.player = new YT.Player(mount,{
+        host:"https://www.youtube-nocookie.com", videoId:keys[0],
+        playerVars:{playsinline:1,controls:detail ? 1 : 0,origin:location.origin},
+        events:{
+          onReady(e){if(valid()){e.target.mute();e.target.playVideo();}},
+          onStateChange(e){
+            if (!valid()) return;
+            if (e.data === 1) {clearTimeout(session.timeout);layer.classList.add("playing");}
+            if (e.data === 0) stopTrailer();
+          },
+          onError(){if(valid() && ++index < keys.length) session.player.loadVideoById(keys[index]);else fail();},
+          onAutoplayBlocked:fail
+        }
+      });
+    } catch {fail();}
+  }
+  function showDetailTrailer(movie,host) {
+    const button=document.createElement("button");
+    button.className="primary";
+    button.textContent="Play trailer";
+    button.onclick=()=>playTrailer(movie,host,true,true);
+    host.append(button);
+    playTrailer(movie,host,true,false);
+  }
+  function syncTrailer() {
+    const blocked=view!=="feed" || document.hidden || !$("#portrait-guard").hidden ||
+      !$("#filters").hidden || $("#details-dialog").open;
+    const candidate=blocked ? null : feed.children[Math.round(feed.scrollTop/Math.max(1,feed.clientHeight))];
+    const next=candidate?.matches(".movie") ? candidate : null;
+    if(next===currentCard) return;
+    if (!playback?.detail) stopTrailer();
+    currentCard=next;
+    if(next) autoTimer=setTimeout(()=>{
+      if(currentCard===next && next.isConnected) playTrailer(bank.get(Number(next.dataset.id)),next,false,false);
+    },5000);
+  }
+  let ignoreRelease=false;
+  function cancelHold(){if(hold) clearTimeout(hold.timer);hold=null;}
+  feed.addEventListener("pointerdown",e=>{
+    cancelHold();
+    ignoreRelease=false;
+    const card=e.target.closest(".movie");
+    if(!card || card!==currentCard || e.target.closest("button,a") || !e.isPrimary) return;
+    hold={x:e.clientX,y:e.clientY,timer:setTimeout(()=>{
+      if(card!==currentCard) return;
+      ignoreRelease=true;
+      playTrailer(bank.get(Number(card.dataset.id)),card,false,true);
+    },550)};
+  });
+  feed.addEventListener("pointermove",e=>{
+    if(hold && Math.hypot(e.clientX-hold.x,e.clientY-hold.y)>10) cancelHold();
+  });
+  for(const type of ["pointerup","pointercancel"]) window.addEventListener(type,cancelHold);
+  feed.addEventListener("click",e=>{
+    if(e.target.closest("button,a") || ignoreRelease) return;
+    if(playback && currentCard?.contains(e.target)) stopTrailer();
+  });
+  feed.addEventListener("scroll",syncTrailer,{passive:true});
+  new MutationObserver(syncTrailer).observe(feed,{childList:true});
+  for(const el of [$("#details-dialog"),$("#filters"),$("#portrait-guard")]){
+    new MutationObserver(syncTrailer).observe(el,{attributes:true,attributeFilter:["hidden","open"]});
+  }
+  $("#details-dialog").addEventListener("close",()=>{stopTrailer();currentCard=null;syncTrailer();});
+  document.addEventListener("visibilitychange",()=>{
+    if(document.hidden){stopTrailer();currentCard=null;}else syncTrailer();
+  });
+  window.addEventListener("pagehide",stopTrailer);
+  style.textContent += `
+    .trailer-layer iframe{width:100%;height:100%;border:0}
+    .feed-player{position:absolute;inset:0;z-index:-1;background:#080808;display:grid;align-items:center;
+      opacity:0;pointer-events:none;transition:opacity .4s ease}
+    .feed-player.playing{opacity:1}
+    .feed-player iframe{height:min(100%,56.25vw)}
+    .detail-player{aspect-ratio:16/9;margin-top:12px}
+    @media(prefers-reduced-motion:reduce){.feed-player{transition:none}}
+  `;
 
   if (movies.length) render();
 })();
