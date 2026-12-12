@@ -112,12 +112,99 @@
     if($("#profile-tabs")) drawCollection();
   }
   function status(msg) {
+    if(persistenceWarning) msg="Device storage unavailable · Sign-in may expire";
     statusText = msg;
     if($("#sync-status")) $("#sync-status").textContent=msg;
   }
-  function cacheAccount() {
-    try { sessionStorage.setItem(sessionKey,JSON.stringify(account)); }
-    catch { status("This session can’t be restored. Keep your sign-in code."); }
+  // IndexedDB can persist a non-exportable CryptoKey across app launches.
+  // Never store the password. Rotate this key for each new sign-in.
+  let deviceKey, loginId, writes=Promise.resolve(), persistenceWarning=false;
+  function deviceSession(action,record) {
+    return new Promise((resolve,reject)=>{
+      const open=indexedDB.open("frame-device-login",1);
+      open.onupgradeneeded=()=>open.result.createObjectStore("sessions");
+      open.onerror=()=>reject(open.error);
+      open.onsuccess=()=>{
+        const db=open.result;
+        try {
+          const tx=db.transaction("sessions",action==="read"?"readonly":"readwrite");
+          const store=tx.objectStore("sessions");
+          const get=store.get("active");
+          get.onsuccess=()=>{
+            if(action==="login") store.put(record,"active");
+            // A stale tab must never recreate a signed-out session.
+            if(action==="update" && get.result?.id===record.id) store.put(record,"active");
+            if(action==="logout" && get.result?.id===record.id) store.delete("active");
+          };
+          tx.oncomplete=()=>resolve(get.result);
+          tx.onabort=()=>reject(tx.error);
+        } catch(error) {reject(error);}
+        finally {db.close();}
+      };
+    });
+  }
+  function validSession(user) {
+    return user?.code && user.base && groups.every(group=>Array.isArray(user.base[group]));
+  }
+  async function restoreLogin() {
+    try {
+      const row=await deviceSession("read");
+      if(row) {
+        const plain=await crypto.subtle.decrypt({name:"AES-GCM",iv:row.iv},row.key,row.data);
+        const user=JSON.parse(new TextDecoder().decode(plain));
+        if(validSession(user)) {
+          deviceKey=row.key;
+          loginId=row.id;
+          return user;
+        }
+      }
+    } catch { /* Restricted browser or missing device key. */ }
+    try {
+      const previous=JSON.parse(sessionStorage.getItem(sessionKey));
+      if(validSession(previous)) return previous;
+    } catch {}
+    return null;
+  }
+  function cacheAccount(first=false) {
+    const user=account;
+    const snapshot=JSON.stringify(user);
+    writes=writes.then(async()=>{
+      if(user!==account) return;
+      if(first || !deviceKey) {
+        deviceKey=await crypto.subtle.generateKey({name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+        loginId=hex(crypto.getRandomValues(new Uint8Array(16)));
+        first=true;
+      }
+      const iv=crypto.getRandomValues(new Uint8Array(12));
+      const data=await crypto.subtle.encrypt({name:"AES-GCM",iv},deviceKey,bytes.encode(snapshot));
+      await deviceSession(first?"login":"update",{id:loginId,key:deviceKey,iv,data});
+      persistenceWarning=false;
+      try {sessionStorage.removeItem(sessionKey);} catch {}
+      if(first) notifyLoginChange(loginId);
+    }).catch(()=>{
+      deviceKey=null;
+      persistenceWarning=true;
+      status("");
+    });
+    return writes;
+  }
+  function notifyLoginChange(id) {
+    try { localStorage.setItem(sessionKey+"-change",id); } catch {}
+  }
+  function onDeviceChange(event) {
+    if(event.key!==sessionKey+"-change" || event.newValue===loginId) return;
+    try {sessionStorage.removeItem(sessionKey);} catch {}
+    location.reload();
+  }
+  async function forgetLogin() {
+    clearTimeout(syncTimer);
+    await writes;
+    if(loginId) await deviceSession("logout",{id:loginId});
+    try { sessionStorage.removeItem(sessionKey); } catch {}
+    account=null;
+    deviceKey=null;
+    loginId=null;
+    notifyLoginChange("signed-out");
   }
   function queueChanges() {
     if(!account) return;
@@ -162,24 +249,32 @@
         user.revision=revision;
         if(changed) installLists(user.pending||merged);
         status(user.pending?"Saving…":"Synced");
-        cacheAccount();
+        if(changed || pending || persistenceWarning) cacheAccount();
         if(!user.pending) return;
       }
       status("Sync pending · Tap to retry");
     } catch { status("Offline · Tap to retry sync"); }
     finally { syncing=false; }
   }
-  function enterAccount(user) {
+  async function enterAccount(user) {
     account=user;
     window.frameSignedIn=true;
     status(user.pending?"Saving…":"Synced");
-    cacheAccount();
     installLists(user.pending||user.base);
+    await cacheAccount(true);
   }
   window.addEventListener("online",syncAccount);
   document.addEventListener("visibilitychange",()=>{if(!document.hidden) syncAccount();});
-  try { account=JSON.parse(sessionStorage.getItem(sessionKey)); } catch {}
-  window.frameSignedIn=!!account;
+  window.addEventListener("storage",onDeviceChange);
+  const restoredLogin=restoreLogin().then(async user=>{
+    if(!user) return;
+    account=user;
+    window.frameSignedIn=true;
+    status(user.pending?"Saving…":"Synced");
+    if(!deviceKey) await cacheAccount(true);
+    else {try {sessionStorage.removeItem(sessionKey);} catch {}}
+  });
+  window.frameSignedIn=false;
 
   let storageWarningShown = false;
 
@@ -1083,7 +1178,8 @@
     // Retain the old catalog so existing watchlist IDs still work.
     movies.forEach(movie => bank.set(movie.id, movie));
 
-    if(account) enterAccount(account);
+    await restoredLogin;
+    if(account) installLists(account.pending||account.base);
     watchedRecords.forEach(movie => register(movie));
 
     for (const movie of account ? [] : read("saved-records", [])) {
@@ -1430,7 +1526,8 @@
       return canvas.toDataURL("image/jpeg",.82);
     } finally {URL.revokeObjectURL(url);}
   }
-  peopleNav.onclick=()=>{
+  peopleNav.onclick=async()=>{
+    await restoredLogin;
     pushPage();
     selectedList=0;
     showProfile();
@@ -1466,8 +1563,10 @@
         if(account.pending) await syncAccount();
         if(account.pending) {msg.textContent="Your changes haven’t synced. Try again when online.";return;}
         if(!confirm(legacy?"You’ll need your old code to import this account later. Sign out?":"Sign out of Frame?")) return;
-        sessionStorage.removeItem(sessionKey);
-        location.reload();
+        try {
+          await forgetLogin();
+          location.reload();
+        } catch {msg.textContent="Couldn’t remove the saved sign-in. Please try again.";}
       };
       return;
     }
@@ -1524,8 +1623,8 @@
         } else user=await exchange(code);
         if(!form.isConnected || !filmDialog.open) return;
         form.reset();
-        enterAccount(user);
-        showProfile();
+        await enterAccount(user);
+        if(form.isConnected && filmDialog.open) showProfile();
       } catch(err) {
         msg.textContent=err.message;
         form.querySelectorAll("button,input").forEach(el=>el.disabled=false);
