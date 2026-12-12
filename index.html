@@ -1118,7 +1118,10 @@
       }
 
       main {
-        height: calc(100dvh - 64px - env(safe-area-inset-bottom));
+        /* Use the same fixed viewport as the bottom bar during iOS relaunch. */
+        position: fixed;
+        inset: 0 0 calc(64px + env(safe-area-inset-bottom));
+        height: auto;
       }
 
       .header {
@@ -3077,12 +3080,10 @@
       }, { passive: false });
     });
 
+    // Keep ordinary swipes independent of main-thread player startup.
     document.addEventListener("touchmove", event => {
-      if (event.touches.length > 1) {
-        event.preventDefault();
-        cancelTap();
-      }
-    }, { passive: false });
+      if (event.touches.length > 1) cancelTap();
+    }, { passive: true });
 
     document.addEventListener("wheel", event => {
       if (event.ctrlKey || event.metaKey) event.preventDefault();
@@ -3130,7 +3131,8 @@
       const showGuard = isPhone && landscape;
       const filtersOpen = !$("#filters").hidden;
 
-      $("#portrait-guard").hidden = !showGuard;
+      const guard = $("#portrait-guard");
+      if (guard.hidden === showGuard) guard.hidden = !showGuard;
       $("#main").inert = showGuard || filtersOpen;
       $(".sidebar").inert = showGuard || filtersOpen;
       $("#filters").inert = showGuard;
@@ -3146,10 +3148,18 @@
       setTimeout(updateOrientationGuard, 100);
     });
 
-    window.addEventListener("pageshow", () => {
-      requestPortrait();
+    function restoreInteraction() {
+      if (document.hidden) return;
+      cancelTap();
       updateOrientationGuard();
-    });
+      requestAnimationFrame(() => {
+        if (!document.hidden) updateOrientationGuard();
+      });
+    }
+
+    window.addEventListener("pageshow", restoreInteraction);
+    document.addEventListener("visibilitychange", restoreInteraction);
+    window.addEventListener("resize", updateOrientationGuard);
 
     document.addEventListener("pointerdown", requestPortrait, { once: true });
 
@@ -3356,7 +3366,7 @@
 })();
 </script>
 
-<script src="./frame-live.js?v=15"></script>
+<script src="./frame-live.js?v=16"></script>
 </body>
 </html>
 

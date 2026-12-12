@@ -2301,17 +2301,8 @@
             );
 
             if (card) {
-              const previousBehavior = feed.style.scrollBehavior;
-              const previousSnap = feed.style.scrollSnapType;
-
-              feed.style.scrollBehavior = "auto";
-              feed.style.scrollSnapType = "none";
-              feed.scrollTop = card.offsetTop;
-
-              requestAnimationFrame(() => {
-                feed.style.scrollSnapType = previousSnap;
-                feed.style.scrollBehavior = previousBehavior;
-              });
+              // Never leave scrolling overrides pending across a suspended frame.
+              feed.scrollTo({top: card.offsetTop, behavior: "instant"});
             }
           }
 
@@ -2427,6 +2418,10 @@
   }
 
   const AUTO_MS = 5000;
+  const ios = typeof navigator !== "undefined" &&
+    (/iPhone|iPad|iPod/.test(navigator.userAgent) ||
+     (navigator.platform==="MacIntel" && navigator.maxTouchPoints>1));
+
   const HOLD_MS = 550;
   let playback, currentCard, countdown, hold;
   let soundWanted = read("trailer-sound", true) !== false;
@@ -2457,7 +2452,7 @@
     clearInterval(old.soundCheck);
     old.loading?.remove();
     old.sound?.remove();
-    old.player?.destroy();
+    try { old.player?.destroy(); } catch { /* Frame already detached on suspend. */ }
     old.layer?.remove();
     old.detailHost?.resetPlayer();
   }
@@ -2514,6 +2509,7 @@
       playback.request(manual);
       return;
     }
+    const knownKeys = countdown?.card === host ? countdown.keys : null;
     if (!preloadKeys) stopTrailer();
     const session = playback = {detail, host, preparing: !!preloadKeys, manual};
     if (detail) session.detailHost = host;
@@ -2541,7 +2537,7 @@
       else if (session.manual) toast("Trailer unavailable for this film.");
     };
     try {
-      const keys = preloadKeys || await trailerKeys(movie);
+      const keys = preloadKeys || knownKeys || await trailerKeys(movie);
       if (!valid()) return;
       if (!keys.length) return fail();
       const YT = await youtube();
@@ -2570,9 +2566,6 @@
               // A blocked sound request may deliver several events for one attempt.
               // Coalesce them and wait for the muted player to settle.
               let retries=0, retryPending=false;
-              const ios = typeof navigator !== "undefined" &&
-                (/iPhone|iPad|iPod/.test(navigator.userAgent) ||
-                 (navigator.platform==="MacIntel" && navigator.maxTouchPoints>1));
               session.retry = () => {
                 if (!valid() || retryPending || session.awaitingTap) return;
                 clearTimeout(session.audioTimeout);
@@ -2695,12 +2688,16 @@
         const keys = await trailerKeys(movie);
         if (!valid()) return;
         if (!keys.length) return clearCountdown();
+        pending.card = card;
+        pending.keys = keys;
         youtube().catch(() => {}); // Warm up the API before the countdown.
         pending.timer = setTimeout(showCountdown, Math.max(0, pending.deadline - performance.now() - 3000));
         function showCountdown() {
           if (!valid()) return;
           pending.deadline = performance.now() + 3000;
-          playTrailer(movie, card, false, false, keys);
+          // On iOS warm the API, but avoid embedding a full-screen invisible
+          // player while the standalone app settles its viewport.
+          if (!ios) playTrailer(movie, card, false, false, keys);
           const badge = pending.badge = document.createElement("button");
           badge.type = "button";
           badge.className = "trailer-countdown";
@@ -2784,6 +2781,7 @@
     new MutationObserver(syncTrailer).observe(el, {attributes: true, attributeFilter: ["hidden","open"]});
   }
   function resetTrailer() {
+    ignoreRelease = false;
     stopTrailer();
     currentCard = null;
   }
@@ -2796,10 +2794,15 @@
   });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) resetTrailer();
-    else syncTrailer();
+    else resumeFeed();
   });
   window.addEventListener("pagehide", resetTrailer);
-  window.addEventListener("pageshow", syncTrailer);
+  function resumeFeed() {
+    if (document.hidden) return;
+    if (phoneTurning) handlePhoneRotation();
+    syncTrailer();
+  }
+  window.addEventListener("pageshow", resumeFeed);
   style.textContent += `
     .trailer-countdown, .trailer-hold {
       position:absolute;
