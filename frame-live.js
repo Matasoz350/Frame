@@ -546,6 +546,7 @@
         : "",
       hasPoster: Boolean(data.poster_path),
       imdbId: data.imdb_id || data.external_ids?.imdb_id || null,
+      trailerVideos: data.videos?.results?.filter(t=>t.type==="Trailer").map(({key,site,type,official})=>({key,site,type,official})),
       loaded: full
     };
   }
@@ -594,7 +595,9 @@
     if (!movie.tmdbId || movie.loaded) return movie;
 
     if (!detailRequests.has(movie.tmdbId)) {
-      const promise = api("/movie/" + movie.tmdbId)
+      const path="/movie/" + movie.tmdbId;
+      const promise = api(path,{append_to_response:"credits,videos"})
+        .catch(()=>api(path))
         .then(data => {
           rememberCredits(data);
           const updated = register(normalizeMovie(data, true));
@@ -2387,21 +2390,50 @@
     document.getElementById("restart-button").click();
   }, true);
 
+  // Key by film ID to avoid confusing remakes or similarly named movies.
+  const vimeoByFilm = new Map([
+    ["tt4975722","1077673275"], // Moonlight
+    ["tt6710474","1077662206"], // Everything Everywhere All at Once
+    ["tt4925292","1082657904"], // Lady Bird
+    ["tt5649144","1078065918"], // The Florida Project
+    ["tt8772262","369339113"], // Midsommar
+    ["tt5727208","561643865"], // Uncut Gems
+    ["tt7784604","263069760"], // Hereditary
+    ["tt13238346","801628614"], // Past Lives
+    ["tt19770238","1086000341"], // Aftersun
+    ["tt9243804","869571583"], // The Green Knight
+    ["tt15239678","910158316"], // Dune: Part Two
+    ["tt15398776","839118796"], // Oppenheimer
+    ["tt3464902","152178357"], // The Lobster
+    ["tt0816692","1030871131"], // Interstellar
+    ["tt1375666","950470815"], // Inception
+    ["tt3783958","183324526"] // La La Land
+  ]);
   const trailerCache = new Map();
   async function trailerKeys(movie) {
-    const {imdbId} = await fullMovie(movie);
-    if (!/^tt\d+$/.test(imdbId || "")) return [];
-    if (!trailerCache.has(imdbId)) {
-      const result = fetch("https://v3-cinemeta.strem.io/meta/movie/" + imdbId + ".json", {signal:AbortSignal.timeout(10000)})
-        .then(async r => {
-          if (!r.ok) throw Error("Trailer lookup failed");
-          const {meta} = await r.json();
-          return (meta?.trailers || []).filter(t => t.type === "Trailer" && /^[\w-]{11}$/.test(t.source)).map(t => t.source);
-        }).catch(e => {trailerCache.delete(imdbId);throw e;});
-      trailerCache.set(imdbId,result);
+    const details = await fullMovie(movie).catch(()=>movie);
+    const {imdbId}=details;
+    const videos=(details.trailerVideos || []).filter(t=>t.type==="Trailer")
+      .sort((a,b)=>Number(!!b.official)-Number(!!a.official));
+    const vimeo=videos.find(t=>t.site==="Vimeo" && /^\d{5,12}$/.test(t.key))?.key || vimeoByFilm.get(imdbId);
+    const ids=videos.filter(t=>t.site==="YouTube").map(t=>t.key);
+    if (/^tt\d+$/.test(imdbId || "")) {
+      if (!trailerCache.has(imdbId)) {
+        const result = fetch("https://v3-cinemeta.strem.io/meta/movie/" + imdbId + ".json", {signal:AbortSignal.timeout(10000)})
+          .then(async r => {
+            if (!r.ok) throw Error("Trailer lookup failed");
+            const {meta} = await r.json();
+            return (meta?.trailers || []).filter(t=>t.type==="Trailer").map(t=>t.source);
+          }).catch(()=>{trailerCache.delete(imdbId);return [];});
+        trailerCache.set(imdbId,result);
+      }
+      ids.push(...await trailerCache.get(imdbId));
     }
-    return trailerCache.get(imdbId);
+    const keys=[...new Set(ids.filter(id=>/^[\w-]{11}$/.test(id)))];
+    if(vimeo) keys.unshift("vimeo:"+vimeo);
+    return keys;
   }
+
   let apiReady;
   function youtube() {
     if (window.YT?.Player) return Promise.resolve(window.YT);
@@ -2423,6 +2455,76 @@
      (navigator.platform==="MacIntel" && navigator.maxTouchPoints>1));
 
   const HOLD_MS = 550;
+  let vimeoSDK;
+  function loadVimeo() {
+    if(window.Vimeo?.Player) return Promise.resolve(window.Vimeo);
+    if(!vimeoSDK) vimeoSDK=new Promise((resolve,reject)=>{
+      const script=document.createElement("script");
+      const timeout=setTimeout(failed,4500);
+      function failed(){
+        clearTimeout(timeout);
+        script.remove();
+        vimeoSDK=null;
+        reject(Error("Vimeo unavailable"));
+      }
+      script.src="https://player.vimeo.com/api/player.js";
+      script.onerror=failed;
+      script.onload=()=>{
+        clearTimeout(timeout);
+        if(window.Vimeo?.Player) resolve(window.Vimeo);
+        else failed();
+      };
+      document.head.append(script);
+    });
+    return vimeoSDK;
+  }
+
+  async function startVimeo(session,id,valid,fallback) {
+    const {host,detail}=session;
+    session.timeout=setTimeout(fallback,6500);
+    try {
+      const Vimeo=await loadVimeo();
+      if(!valid()) return;
+      const layer=session.layer=document.createElement("div");
+      layer.className="trailer-layer "+(detail?"detail-player":"feed-player starting");
+      const frame=document.createElement("iframe");
+      frame.title="Movie trailer";
+      frame.allow="autoplay; fullscreen; picture-in-picture";
+      frame.src="https://player.vimeo.com/video/"+id+"?dnt=1&playsinline=1&muted=1&controls="+(detail?1:0);
+      layer.append(frame);
+      host.append(layer);
+      const player=new Vimeo.Player(frame);
+      let playing=false,muted=true;
+      const adapter=session.player={
+        destroy(){player.destroy().catch(()=>{});},
+        getPlayerState:()=>playing?1:2,
+        isMuted:()=>muted,
+        getVolume:()=>muted?0:100,
+        setVolume(value){player.setVolume(value/100).catch(()=>{});},
+        mute(){muted=true;player.setMuted(true).catch(()=>{});},
+        unMute(){muted=false;player.setMuted(false).catch(()=>{muted=true;});},
+        playVideo(){player.play().catch(fallback);}
+      };
+      player.on("error",fallback);
+      player.on("ended",()=>{if(valid()) stopTrailer();});
+      player.on("volumechange",data=>{if(valid()) muted=data.muted || data.volume===0;});
+      player.on("playing",()=>{
+        if(!valid() || playing) return;
+        playing=true;
+        clearTimeout(session.timeout);
+        session.loading?.remove();
+        layer.classList.remove("starting");
+        layer.classList.add("playing");
+        if(detail) host.classList.add("ready");
+        if(soundWanted && !ios && !session.triedAudio) session.setSound(true);
+      });
+      await player.ready();
+      if(!valid()) return;
+      setupSound(session,host,adapter,valid);
+      await player.play();
+    } catch {fallback();}
+  }
+
   let playback, currentCard, countdown, hold;
   let soundWanted = read("trailer-sound", true) !== false;
   let ignoreRelease = false;
@@ -2503,7 +2605,7 @@
     }, 500);
   }
 
-  async function playTrailer(movie, host, detail, manual, preloadKeys = null) {
+  async function playTrailer(movie, host, detail, manual, preloadKeys = null, backup = null) {
     // Reuse the same iframe on a tap, hold or timer completion.
     if (!detail && playback?.preparing && playback.host === host) {
       playback.request(manual);
@@ -2537,9 +2639,19 @@
       else if (session.manual) toast("Trailer unavailable for this film.");
     };
     try {
-      const keys = preloadKeys || knownKeys || await trailerKeys(movie);
+      const keys = backup || preloadKeys || knownKeys || await trailerKeys(movie);
       if (!valid()) return;
       if (!keys.length) return fail();
+      if(keys[0].startsWith("vimeo:")) {
+        const fallback=()=>{
+          if(!valid()) return;
+          if(keys.length===1) return fail();
+          // Preserve the open details page and close button across providers.
+          session.detailHost=null;
+          playTrailer(movie,host,detail,manual,null,keys.slice(1));
+        };
+        return startVimeo(session,keys[0].slice(6),valid,fallback);
+      }
       const YT = await youtube();
       if (!valid()) return;
       const layer = session.layer = document.createElement("div");
@@ -2690,14 +2802,15 @@
         if (!keys.length) return clearCountdown();
         pending.card = card;
         pending.keys = keys;
-        youtube().catch(() => {}); // Warm up the API before the countdown.
+        const preferVimeo=keys[0].startsWith("vimeo:");
+        (preferVimeo ? loadVimeo() : youtube()).catch(() => {}); // Warm up the API before the countdown.
         pending.timer = setTimeout(showCountdown, Math.max(0, pending.deadline - performance.now() - 3000));
         function showCountdown() {
           if (!valid()) return;
           pending.deadline = performance.now() + 3000;
           // On iOS warm the API, but avoid embedding a full-screen invisible
           // player while the standalone app settles its viewport.
-          if (!ios) playTrailer(movie, card, false, false, keys);
+          if (!ios && !preferVimeo) playTrailer(movie, card, false, false, keys);
           const badge = pending.badge = document.createElement("button");
           badge.type = "button";
           badge.className = "trailer-countdown";
