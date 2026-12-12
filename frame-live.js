@@ -1521,22 +1521,105 @@
     return apiReady;
   }
 
-  let playback, currentCard, autoTimer, hold;
+  const AUTO_MS = 5000;
+  const HOLD_MS = 550;
+  let playback, currentCard, countdown, hold;
+  let soundWanted = read("trailer-sound", true);
+  let ignoreRelease = false;
+
+  function clearCountdown() {
+    if (!countdown) return;
+    clearTimeout(countdown.timer);
+    countdown.badge?.remove();
+    countdown = null;
+  }
+
+  function cancelHold() {
+    if (!hold) return;
+    clearTimeout(hold.timer);
+    hold.ring.remove();
+    hold = null;
+  }
+
   function stopTrailer() {
-    clearTimeout(autoTimer);
+    clearCountdown();
+    cancelHold();
     const old = playback;
     playback = null;
     if (!old) return;
     clearTimeout(old.timeout);
+    clearTimeout(old.audioTimeout);
+    clearInterval(old.soundCheck);
+    old.loading?.remove();
+    old.sound?.remove();
     old.player?.destroy();
     old.layer?.remove();
   }
+
+  const speaker = '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9h4l5-4v14l-5-4H3Z"/>';
+  function setupSound(session, host, player, valid) {
+    const button = session.sound = document.createElement("button");
+    button.type = "button";
+    button.className = "trailer-sound header-button";
+    if (session.detail) host.insertBefore(button, session.layer);
+    else $("#restart-button").before(button);
+
+    function display(muted) {
+      const label = session.blocked ? "Play trailer" : muted ? "Tap for sound" : "Mute";
+      if (button.title === label) return;
+      button.title = label;
+      button.setAttribute("aria-label", label);
+      button.classList.toggle("quiet", muted || !!session.blocked);
+      const waves = muted ? "M16 10l5 5m0-5-5 5" : "M16 9a5 5 0 0 1 0 6m3-9a9 9 0 0 1 0 12";
+      button.innerHTML = speaker + '<path d="' + waves + '"/></svg><span>' + label + '</span>';
+    }
+
+    session.setSound = enabled => {
+      session.muted = !enabled;
+      if (enabled) {
+        player.unMute();
+        if (player.getVolume() === 0) player.setVolume(80);
+      } else {
+        player.mute();
+      }
+      display(!enabled);
+    };
+    button.onclick = () => {
+      if (!valid()) return;
+      soundWanted = !!session.blocked || session.muted;
+      write("trailer-sound", soundWanted);
+      session.blocked = false;
+      session.setSound(soundWanted);
+      // Some browsers require unMute and playVideo to run inside the same tap.
+      if (soundWanted) player.playVideo();
+    };
+    session.setSound(soundWanted);
+    // YouTube can change volume independently, including from its details controls.
+    session.soundCheck = setInterval(() => {
+      if (!valid() || session.blocked || player.getPlayerState() !== 1) return;
+      session.muted = player.isMuted() || player.getVolume() === 0;
+      display(session.muted);
+    }, 500);
+  }
+
   async function playTrailer(movie, host, detail, manual) {
     stopTrailer();
     const session = playback = {detail};
+    if (!detail) {
+      session.loading = document.createElement("span");
+      session.loading.className = "trailer-countdown";
+      session.loading.textContent = "Starting trailer…";
+      session.loading.setAttribute("role", "status");
+      host.append(session.loading);
+    }
     const valid = () => playback === session && host.isConnected && !document.hidden &&
       (detail ? $("#details-dialog").open : currentCard === host && !$("#details-dialog").open);
-    const fail = () => {if (valid()) {stopTrailer();if (manual) toast("Trailer unavailable for this film.");}};
+    const fail = () => {
+      if (!valid()) return;
+      stopTrailer();
+      if (detail) host.querySelector("button").textContent = "Trailer unavailable · Retry";
+      else if (manual) toast("Trailer unavailable for this film.");
+    };
     try {
       const keys = await trailerKeys(movie);
       if (!valid()) return;
@@ -1546,84 +1629,258 @@
       const layer = session.layer = document.createElement("div");
       layer.className = detail ? "trailer-layer detail-player" : "trailer-layer feed-player";
       const mount = document.createElement("div");
-      layer.append(mount);host.append(layer);
+      layer.append(mount);
+      host.append(layer);
       let index = 0;
-      session.timeout = setTimeout(fail,12000);
-      session.player = new YT.Player(mount,{
-        host:"https://www.youtube-nocookie.com", videoId:keys[0],
-        playerVars:{playsinline:1,controls:detail ? 1 : 0,origin:location.origin},
-        events:{
-          onReady(e){if(valid()){e.target.mute();e.target.playVideo();}},
-          onStateChange(e){
+      session.timeout = setTimeout(fail, 12000);
+      session.player = new YT.Player(mount, {
+        host: "https://www.youtube-nocookie.com",
+        videoId: keys[0],
+        playerVars: {playsinline: 1, controls: detail ? 1 : 0, iv_load_policy: 3, origin: location.origin},
+        events: {
+          onReady({target}) {
             if (!valid()) return;
-            if (e.data === 1) {clearTimeout(session.timeout);layer.classList.add("playing");}
-            if (e.data === 0) stopTrailer();
+            setupSound(session, host, target, valid);
+            // Some WebViews leave playback unstarted without firing onAutoplayBlocked.
+            session.audioTimeout = setTimeout(() => {
+              if (!valid() || session.muted || session.blocked) return;
+              if ([-1, 2, 5].includes(target.getPlayerState())) {
+                session.setSound(false);
+                target.playVideo();
+              }
+            }, 3000);
+            target.playVideo();
           },
-          onError(){if(valid() && ++index < keys.length) session.player.loadVideoById(keys[index]);else fail();},
-          onAutoplayBlocked:fail
+          onAutoplayBlocked({target}) {
+            if (!valid()) return;
+            // A muted fallback is temporary. Keep the listener's sound preference.
+            if (!session.muted) {
+              session.setSound(false);
+              target.playVideo();
+            } else {
+              clearTimeout(session.timeout);
+              session.loading?.remove();
+              session.blocked = true;
+              session.setSound(false);
+            }
+          },
+          onStateChange({data}) {
+            if (!valid()) return;
+            if (data === 1) {
+              clearTimeout(session.timeout);
+              clearTimeout(session.audioTimeout);
+              session.loading?.remove();
+              session.blocked = false;
+              layer.classList.add("playing");
+              if (detail) host.querySelector("button").textContent = "Replay trailer";
+            }
+            if (data === 0) stopTrailer();
+          },
+          onError() {
+            if (valid() && ++index < keys.length) session.player.loadVideoById(keys[index]);
+            else fail();
+          }
         }
       });
-    } catch {fail();}
+    } catch { fail(); }
   }
-  function showDetailTrailer(movie,host) {
-    const button=document.createElement("button");
-    button.className="primary";
-    button.textContent="Play trailer";
-    button.onclick=()=>playTrailer(movie,host,true,true);
+
+  function showDetailTrailer(movie, host) {
+    const button = document.createElement("button");
+    button.className = "primary";
+    button.textContent = "Play trailer";
+    button.onclick = () => {
+      button.textContent = "Play trailer";
+      playTrailer(movie, host, true, true);
+    };
     host.append(button);
-    playTrailer(movie,host,true,false);
+    playTrailer(movie, host, true, false);
   }
+
+  function scheduleTrailer(card) {
+    const movie = bank.get(Number(card.dataset.id));
+    if (!movie) return;
+    const pending = countdown = {deadline: performance.now() + AUTO_MS};
+    const valid = () => countdown === pending && card === currentCard && card.isConnected;
+    // Skip fast swipes and only promise playback once a trailer is listed.
+    pending.timer = setTimeout(async () => {
+      try {
+        const keys = await trailerKeys(movie);
+        if (!valid()) return;
+        if (!keys.length) return clearCountdown();
+        // Even a slow metadata lookup should give some advance warning.
+        pending.deadline = Math.max(pending.deadline, performance.now() + 3000);
+        const badge = pending.badge = document.createElement("button");
+        badge.type = "button";
+        badge.className = "trailer-countdown";
+        badge.setAttribute("aria-label", "Play trailer now");
+        badge.innerHTML = '<svg viewBox="0 0 12 14" aria-hidden="true"><path fill="currentColor" d="M1 1L11 7 1 13Z"/></svg><span></span><i></i>';
+        badge.onclick = () => { if (valid()) playTrailer(movie, card, false, true); };
+        card.append(badge);
+        const label = badge.querySelector("span");
+        const line = badge.querySelector("i");
+        line.style.animationDuration = AUTO_MS + "ms";
+        line.style.animationDelay = Math.min(0, pending.deadline - performance.now() - AUTO_MS) + "ms";
+        function tick() {
+          if (!valid()) return;
+          const left = pending.deadline - performance.now();
+          if (left <= 0) {
+            if (hold) {
+              pending.timer = setTimeout(tick, 50);
+              return;
+            }
+            playTrailer(movie, card, false, false);
+            return;
+          }
+          const seconds = Math.ceil(left / 1000);
+          label.textContent = "Trailer in " + seconds + "s";
+          pending.timer = setTimeout(tick, Math.ceil(left - (seconds - 1) * 1000));
+        }
+        tick();
+      } catch {
+        if (valid()) clearCountdown();
+      }
+    }, 350);
+  }
+
   function syncTrailer() {
-    const blocked=view!=="feed" || document.hidden || !$("#portrait-guard").hidden ||
-      !$("#filters").hidden || $("#details-dialog").open;
-    const candidate=blocked ? null : feed.children[Math.round(feed.scrollTop/Math.max(1,feed.clientHeight))];
-    const next=candidate?.matches(".movie") ? candidate : null;
-    if(next===currentCard) return;
+    const blocked = view !== "feed" || feed.hidden || document.hidden ||
+      !$("#portrait-guard").hidden || !$("#filters").hidden || $("#details-dialog").open;
+    const candidate = blocked ? null : feed.children[Math.round(feed.scrollTop / Math.max(1, feed.clientHeight))];
+    const next = candidate?.matches(".movie") ? candidate : null;
+    if (next === currentCard) return;
     if (!playback?.detail) stopTrailer();
-    currentCard=next;
-    if(next) autoTimer=setTimeout(()=>{
-      if(currentCard===next && next.isConnected) playTrailer(bank.get(Number(next.dataset.id)),next,false,false);
-    },5000);
+    currentCard = next;
+    if (next) scheduleTrailer(next);
   }
-  let ignoreRelease=false;
-  function cancelHold(){if(hold) clearTimeout(hold.timer);hold=null;}
-  feed.addEventListener("pointerdown",e=>{
+
+  feed.addEventListener("pointerdown", e => {
     cancelHold();
-    ignoreRelease=false;
-    const card=e.target.closest(".movie");
-    if(!card || card!==currentCard || e.target.closest("button,a") || !e.isPrimary) return;
-    hold={x:e.clientX,y:e.clientY,timer:setTimeout(()=>{
-      if(card!==currentCard) return;
-      ignoreRelease=true;
-      playTrailer(bank.get(Number(card.dataset.id)),card,false,true);
-    },550)};
+    ignoreRelease = false;
+    const card = e.target.closest(".movie");
+    if (playback || !card || card !== currentCard || e.target.closest("button,a") ||
+        !e.isPrimary || e.button !== 0) return;
+    const bounds = card.getBoundingClientRect();
+    const ring = document.createElement("span");
+    ring.className = "trailer-hold";
+    ring.setAttribute("aria-hidden", "true");
+    ring.innerHTML = '<svg viewBox="0 0 48 48"><circle cx="24" cy="24" r="20" pathLength="100"/><path fill="white" d="M20 16l12 8-12 8Z"/></svg>';
+    ring.style.left = Math.max(30, Math.min(bounds.width - 30, e.clientX - bounds.left)) + "px";
+    const y = e.clientY - bounds.top;
+    ring.style.top = (y < 185 ? y + 65 : y - 65) + "px";
+    ring.style.setProperty("--hold-duration", HOLD_MS + "ms");
+    card.append(ring);
+    hold = {x: e.clientX, y: e.clientY, ring, timer: setTimeout(() => {
+      if (card !== currentCard) return cancelHold();
+      ignoreRelease = true;
+      playTrailer(bank.get(Number(card.dataset.id)), card, false, true);
+    }, HOLD_MS)};
   });
-  feed.addEventListener("pointermove",e=>{
-    if(hold && Math.hypot(e.clientX-hold.x,e.clientY-hold.y)>10) cancelHold();
+  feed.addEventListener("pointermove", e => {
+    if (hold && Math.hypot(e.clientX - hold.x, e.clientY - hold.y) > 10) cancelHold();
   });
-  for(const type of ["pointerup","pointercancel"]) window.addEventListener(type,cancelHold);
-  feed.addEventListener("click",e=>{
-    if(e.target.closest("button,a") || ignoreRelease) return;
-    if(playback && currentCard?.contains(e.target)) stopTrailer();
+  for (const type of ["pointerup", "pointercancel", "blur"]) window.addEventListener(type, cancelHold);
+  feed.addEventListener("click", e => {
+    if (e.target.closest("button,a") || ignoreRelease) return;
+    if (playback && currentCard?.contains(e.target)) stopTrailer();
   });
-  feed.addEventListener("scroll",syncTrailer,{passive:true});
-  new MutationObserver(syncTrailer).observe(feed,{childList:true});
-  for(const el of [$("#details-dialog"),$("#filters"),$("#portrait-guard")]){
-    new MutationObserver(syncTrailer).observe(el,{attributes:true,attributeFilter:["hidden","open"]});
+  feed.addEventListener("scroll", syncTrailer, {passive: true});
+  new MutationObserver(syncTrailer).observe(feed, {childList: true, attributes: true, attributeFilter: ["hidden"]});
+  for (const el of [$("#details-dialog"), $("#filters"), $("#portrait-guard")]) {
+    new MutationObserver(syncTrailer).observe(el, {attributes: true, attributeFilter: ["hidden","open"]});
   }
-  $("#details-dialog").addEventListener("close",()=>{stopTrailer();currentCard=null;syncTrailer();});
-  document.addEventListener("visibilitychange",()=>{
-    if(document.hidden){stopTrailer();currentCard=null;}else syncTrailer();
+  function resetTrailer() {
+    stopTrailer();
+    currentCard = null;
+  }
+  $("#details-dialog").addEventListener("close", () => { resetTrailer(); syncTrailer(); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) resetTrailer();
+    else syncTrailer();
   });
-  window.addEventListener("pagehide",stopTrailer);
+  window.addEventListener("pagehide", resetTrailer);
+  window.addEventListener("pageshow", syncTrailer);
   style.textContent += `
-    .trailer-layer iframe{width:100%;height:100%;border:0}
-    .feed-player{position:absolute;inset:0;z-index:-1;background:#080808;display:grid;align-items:center;
-      opacity:0;pointer-events:none;transition:opacity .4s ease}
-    .feed-player.playing{opacity:1}
-    .feed-player iframe{height:min(100%,56.25vw)}
-    .detail-player{aspect-ratio:16/9;margin-top:12px}
-    @media(prefers-reduced-motion:reduce){.feed-player{transition:none}}
+    .trailer-countdown, .trailer-hold {
+      position:absolute;
+      z-index:2;
+      background:rgba(12,12,12,.76);
+      border:1px solid #ffffff40;
+      color:#fff;
+      border-radius:32px;
+      backdrop-filter:blur(16px);
+      -webkit-backdrop-filter:blur(16px);
+      box-shadow:0 2px 12px #0002;
+    }
+    .trailer-countdown {
+      top:126px;
+      left:30px;
+      padding:9px 14px 11px;
+      overflow:hidden;
+      font-size:11px;
+      font-weight:600;
+      font-variant-numeric:tabular-nums;
+      display:flex;
+      align-items:center;
+      gap:7px;
+    }
+    .trailer-countdown svg {width:9px;height:11px}
+    .trailer-countdown i {
+      position:absolute;
+      inset:auto 0 0;
+      height:3px;
+      background:#90cea1;
+      transform-origin:left;
+      animation:trailer-fill linear both;
+    }
+    @keyframes trailer-fill {from{transform:scaleX(0)} to{transform:scaleX(1)}}
+    .trailer-hold {
+      transform:translate(-50%,-50%);
+      pointer-events:none;
+      animation:trailer-appear 100ms ease-out both;
+    }
+    @keyframes trailer-appear {from{opacity:0} to{opacity:1}}
+    .trailer-hold svg {width:46px;height:46px}
+    .trailer-hold circle {
+      fill:none;
+      stroke:#90cea1;
+      stroke-width:3;
+      stroke-linecap:round;
+      stroke-dasharray:100;
+      transform:rotate(-90deg);
+      transform-origin:center;
+      animation:trailer-ring var(--hold-duration) linear both;
+    }
+    @keyframes trailer-ring {from{stroke-dashoffset:100} to{stroke-dashoffset:0}}
+    .trailer-layer iframe {width:100%;height:100%;border:0;display:block}
+    .feed-player {
+      position:absolute;
+      inset:0;
+      z-index:-1;
+      background:#080808;
+      display:grid;
+      align-items:center;
+      opacity:0;
+      pointer-events:none;
+      transition:opacity .5s ease;
+    }
+    .feed-player.playing {opacity:1}
+    .feed-player iframe {height:min(100%,56.25vw)}
+    .detail-player {aspect-ratio:16/9;margin-top:12px}
+    .detail-trailer .trailer-sound {margin:10px auto 0;width:auto;padding:8px 14px}
+    .trailer-sound.quiet {background:#f8f8f8;color:#121212;font-weight:600}
+    @media(max-width:650px) {
+      .trailer-countdown {left:16px;top:calc(105px + env(safe-area-inset-top,0px))}
+      .header-actions .trailer-sound span {display:none}
+    }
+    @media(min-width:335px) and (max-width:650px) {
+      .header-actions .trailer-sound.quiet {width:auto;padding:8px 12px;gap:6px}
+      .header-actions .trailer-sound.quiet span {display:inline}
+    }
+    @media(prefers-reduced-motion:reduce) {
+      .feed-player {transition:none}
+      .trailer-countdown i {display:none}
+    }
   `;
 
   if (movies.length) render();
