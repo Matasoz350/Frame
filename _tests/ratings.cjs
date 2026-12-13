@@ -7,7 +7,8 @@ const cache=new Map();
 const route=vm.runInNewContext('(async (url,env,ctx)=>{'+code+'})',{
   Request,URL,AbortSignal,reply:(data,status=200,headers)=>Response.json(data,{status,headers}),
   caches:{default:{match:k=>cache.get(k.url)?.clone(),put:async(k,v)=>cache.set(k.url,v)}},
-  fetch:async u=>{
+  fetch:async (u,options)=>{
+    assert.equal(options.redirect,"manual");
     calls++;
     assert.equal(u.searchParams.get("apikey"),"dummy");
     assert.equal(u.searchParams.get("i"),id);

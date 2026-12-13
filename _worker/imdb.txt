@@ -13,7 +13,7 @@
         const endpoint = new URL("https://www.omdbapi.com/");
         endpoint.searchParams.set("i",id);
         endpoint.searchParams.set("apikey",key);
-        const res = await fetch(endpoint,{signal:AbortSignal.timeout(6000),redirect:"error"});
+        const res = await fetch(endpoint,{signal:AbortSignal.timeout(6000),redirect:"manual"});
         const data = await res.json();
         if (!res.ok || data.Response !== "True" || data.imdbID !== id) {
           if (/limit/i.test(data.Error || "")) return reply({error:"OMDb daily limit"},429);
