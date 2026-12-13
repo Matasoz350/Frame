@@ -943,6 +943,8 @@
         ? state.error
         : state.more
           ? (state.minimum && !state.items.length ? "No matches in this batch. Try more films or lower the IMDb minimum." : "Keep discovering.")
+          : ["watchlist","watched"].includes(state.view) && !state.items.length && search.value.trim()
+            ? "No films match your search. Try another title or genre."
           : state.view === "watched"
             ? state.items.length ? "Your watched movies are kept here." : "No watched movies found. Tap the eye on a film to mark it watched."
           : state.view === "watchlist"
@@ -1295,6 +1297,41 @@
     }
   }
 
+  // Share each list's selection between its main view and Profile.
+  const listGenres = { watchlist: "", watched: "" };
+  const libraryTools = document.createElement("div");
+  libraryTools.className = "collection-tools";
+  libraryTools.hidden = true;
+  $("#search-wrapper").after(libraryTools);
+
+  function filterCollection(key, all, tools, refresh, query = "") {
+    const genresOf = movie => (movie.genres || []).map(normalizedGenre);
+    const choices = [...new Set(all.flatMap(genresOf))].filter(Boolean).sort();
+    if (!choices.includes(listGenres[key])) listGenres[key] = "";
+    const genre = listGenres[key];
+    const matches = all.filter(movie =>
+      (!genre || genresOf(movie).includes(genre)) &&
+      (!query || [movie.title, movie.director, ...(movie.genres || []), ...(movie.cast || [])]
+        .join(" ").toLowerCase().includes(query))
+    );
+    tools.hidden = !all.length;
+    tools.innerHTML = `
+      <label class="genre-picker">
+        <select aria-label="Filter ${key === "watched" ? "watched movies" : "watchlist"} by genre">
+          <option value="">All genres</option>
+          ${choices.map(g => '<option' + (genre === g ? ' selected' : '') + '>' + escapeHTML(g) + '</option>').join("")}
+        </select>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg>
+      </label>
+      <span role="status">${matches.length} ${matches.length === 1 ? "film" : "films"}</span>`;
+    tools.querySelector("select").onchange = e => {
+      listGenres[key] = e.target.value;
+      refresh();
+      tools.querySelector("select").focus({preventScroll:true});
+    };
+    return matches;
+  }
+
   // Replace the old renderer and its position-fix wrapper.
   render = function () {
     if (!ready) {
@@ -1330,22 +1367,22 @@
 
     $("#saved-count").textContent = savedMovies.size;
     $("#watched-count").textContent = watchedRecords.size;
-    $(".tabs").hidden = view === "watched";
-    $("#filter-button").hidden = view === "watched";
+    const isList = view === "watchlist" || view === "watched";
+    $(".tabs").hidden = isList;
+    $("#filter-button").hidden = isList;
+    $("#restart-button").hidden = isList;
+    libraryTools.hidden = !isList;
 
     const state = createState();
 
-    if (view === "watchlist" || view === "watched") {
-      const query = search.value.trim().toLowerCase();
-
-      state.items = (view === "watched"
+    if (isList) {
+      const all = (view === "watched"
         ? [...watchedRecords.values()].sort((a, b) => (b.watchedAt || 0) - (a.watchedAt || 0))
-        : [...savedMovies].map(id => bank.get(id)))
-        .filter(Boolean)
-        .filter(movie => !query || [
-          movie.title, movie.director, ...movie.genres, ...movie.cast
-        ].join(" ").toLowerCase().includes(query));
-
+        : [...savedMovies].map(id => bank.get(id))).filter(Boolean);
+      state.items = filterCollection(view, all, libraryTools, () => {
+        grid.scrollTop = 0;
+        render();
+      }, search.value.trim().toLowerCase());
       state.more = false;
     } else if (view === "feed") {
       // A saved movie disappears when returning to the feed.
@@ -1521,6 +1558,11 @@
   $(".navigation").append(peopleNav);
   const filmDialog = $("#details-dialog");
   const contentPane = $("#details-content");
+  const profileBack = document.createElement("button");
+  profileBack.className = "profile-back";
+  profileBack.innerHTML = icon("arrow") + "Back";
+  profileBack.onclick = () => filmDialog.close();
+  filmDialog.prepend(profileBack);
   const stack = [];
   const previous = document.createElement("button");
   previous.className = "close-button actor-back";
@@ -1616,12 +1658,22 @@
     const box=$("#profile-results");
     if(!box) return;
     $$("#profile-tabs button").forEach((el,i)=>el.setAttribute("aria-pressed",String(i===selectedList)));
+    const tools = $("#profile-tools");
+    tools.hidden = selectedList === 2;
     if(selectedList===2) {
       box.innerHTML='<div id="liked-grid"></div>';
       loadActors();
       return;
     }
-    const items = selectedList ? [...watchedRecords.values()] : [...savedMovies].map(id=>bank.get(id)).filter(Boolean);
+    const key = selectedList ? "watched" : "watchlist";
+    const all = selectedList ? [...watchedRecords.values()] : [...savedMovies].map(id=>bank.get(id)).filter(Boolean);
+    const items = filterCollection(key, all, tools, () => {
+      drawCollection();
+      if (view === key) {
+        grid.scrollTop = 0;
+        render();
+      }
+    });
     box.innerHTML = items.length ? '<div class="profile-films">'+items.reverse().map(m=>
       '<button data-library="'+Number(m.id)+'"><img loading="lazy" alt="" src="'+escapeHTML(m.poster)+'"><b>'+escapeHTML(m.title)+'</b><small>'+escapeHTML(m.year)+'</small></button>').join("")+'</div>' :
       '<div class="pf-empty">'+(selectedList?eyeIcon:icon("heart"))+'<b>'+(selectedList?"No watched films yet":"Your watchlist is empty")+'</b><span>'+
@@ -1640,7 +1692,7 @@
         (account?'<path d="M2 5h3l1.5-2h3L11 5h3v8H2Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="8" cy="8.7" r="2.3" fill="none" stroke="currentColor" stroke-width="1.4"/>':'<path d="M8 2v12M2 8h12" stroke="currentColor" stroke-width="2.6"/>')+'</svg></span></button></div>'+
       '<div id="profile-tabs" role="group" aria-label="Collections">'+
       [icon("heart"),eyeIcon,peopleNav.querySelector("svg").outerHTML].map((svg,i)=>'<button>'+svg+["Watchlist","Watched","Favorite actors"][i]+'</button>').join("")+
-      '</div><div id="profile-results"></div></section>';
+      '</div><div id="profile-tools" class="collection-tools" hidden></div><div id="profile-results"></div></section>';
     if(cover && cover.startsWith("https://image.tmdb.org/")) $(".pf-cover").style.backgroundImage='url("'+cover+'")';
     $("#pf-name").onclick=()=>accountPage(false);
     $("#pf-avatar").onclick=()=>account ? editPicture() : accountPage(true);
@@ -3219,6 +3271,26 @@
     #profile-tabs {display:flex;border-bottom:1px solid #272727;padding:0 var(--edge)}
     #profile-tabs button {display:grid;justify-items:center;flex:1;padding:10px 0 12px;gap:7px;color:#999;font-size:11px;border-bottom:2px solid transparent}
     #profile-tabs button[aria-pressed=true] {border-color:white;color:white}
+    .profile-back,.film-page:has(.frame-profile) #close-details {display:none}
+    .film-page:has(.frame-profile) .profile-back {
+      display:inline-flex;position:absolute;align-items:center;gap:7px;z-index:3;
+      top:calc(12px + env(safe-area-inset-top));left:16px;min-height:44px;
+      border-radius:999px;background:#080808b8;backdrop-filter:blur(16px);
+      border:1px solid #ffffff36;padding:0 16px 0 12px;color:#fff;font-size:15px;font-weight:600
+    }
+    .profile-back svg {width:21px;height:21px;transform:rotate(180deg)}
+    .collection-tools {display:flex;flex:none;align-items:center;justify-content:space-between;
+      margin:0 30px 16px;color:#aaa;font-size:13px}
+    @media(max-width:750px){.collection-tools {margin-inline:18px}}
+    #profile-tools {margin:0;padding:16px var(--edge) 0}
+    .genre-picker {position:relative;max-width:72%}
+    .genre-picker select {appearance:none;-webkit-appearance:none;display:block;
+      width:100%;height:44px;padding:0 40px 0 16px;background:#191919;color:white;
+      border:1px solid #ffffff36;border-radius:999px;font:inherit;font-weight:600;
+      font-size:15px;cursor:pointer;color-scheme:dark}
+    .genre-picker select:focus-visible {outline:2px solid #9de0bd}
+    .genre-picker svg {pointer-events:none;position:absolute;right:15px;top:15px;
+      width:14px;height:14px;stroke:#9de0bd;stroke-width:2;fill:none;stroke-linecap:round}
     #profile-results {padding:20px var(--edge)}
     .profile-films {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(29%,128px),1fr));gap:18px 10px}
     .profile-films button {display:flex;flex-direction:column;gap:5px;text-align:left;font-size:12px;padding:0}
