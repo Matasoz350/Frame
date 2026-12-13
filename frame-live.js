@@ -336,9 +336,10 @@
     }
     #feed > .live-end {
       min-height: 170px;
-      scroll-snap-align: start;
+      overflow-anchor: none;
       background: #080808;
     }
+    #feed > .movie + .live-end {scroll-snap-align: start}
     .live-end button {
       padding: 12px 20px;
       margin-top: 12px;
@@ -999,6 +1000,31 @@
     grid.querySelectorAll(".tile-score").forEach(tile=>tileObserver.observe(tile));
   }
 
+  // A restored tab can have a pixel offset from a different viewport height.
+  // Align only on initial layout or restore, never during a user's swipe.
+  let alignmentFrame = 0;
+  function cancelAlignment() {
+    cancelAnimationFrame(alignmentFrame);
+    alignmentFrame = 0;
+  }
+  function alignOnOpen() {
+    cancelAlignment();
+    if (view !== "feed" || document.hidden || !feed.clientHeight) return;
+    const index = Math.round(feed.scrollTop / feed.clientHeight);
+    const card = feed.children[index];
+    if (!card?.classList.contains("movie")) return;
+    alignmentFrame = requestAnimationFrame(() => {
+      alignmentFrame = 0;
+      if (view !== "feed" || document.hidden || !feed.clientHeight || card.parentElement !== feed) return;
+      if (Math.abs(feed.scrollTop - card.offsetTop) > 0.5)
+        feed.scrollTo({top:card.offsetTop, behavior:"instant"});
+    });
+  }
+  window.addEventListener("pageshow", alignOnOpen);
+  document.addEventListener("visibilitychange", alignOnOpen);
+  for (const type of ["wheel", "pointerdown", "touchstart", "keydown"])
+    window.addEventListener(type, cancelAlignment, {capture:true, passive:true});
+
   function paint(state) {
     if (state !== activeState) return;
 
@@ -1020,7 +1046,8 @@
         ? null
         : feed.querySelector(`.movie[data-id="${state.anchor}"]`);
 
-      if (anchor) feed.scrollTop = anchor.offsetTop;
+      feed.scrollTop = anchor?.offsetTop ?? 0;
+      if (state.items.length) alignOnOpen();
     } else {
       grid.scrollTop = state.gridTop;
     }
@@ -1063,11 +1090,13 @@
   }
 
   function publishMovies(state) {
-    if (state === activeState && displayedState === state && view === "feed") {
+    // Replace the initial loader outright so it cannot pull the feed to the end.
+    if (state === activeState && displayedState === state && view === "feed" && renderedCount > 0) {
       const first = renderedCount;
       const footer = feed.querySelector(".live-end");
-      footer?.insertAdjacentHTML("beforebegin", state.items.slice(first)
-        .map((movie, i) => movieCard(movie, first + i)).join(""));
+      if (!footer) return paint(state);
+      footer.outerHTML = state.items.slice(first)
+        .map((movie, i) => movieCard(movie, first + i)).join("") + endMarkup(state);
       renderedCount = state.items.length;
       filteredMovies = state.items;
       scheduleSeen();
@@ -1369,14 +1398,6 @@
       "No matches. Try adjusting your filters." + (missing ? " Some films have missing ratings or durations." : "") : "";
     tools.hidden = !all.length;
     tools.innerHTML = `
-      <label class="genre-picker">
-        <select aria-label="Filter ${key === "watched" ? "watched movies" : "watchlist"} by genre">
-          <option value="">All genres</option>
-          ${filters.genres.length > 1 ? '<option disabled selected>'+filters.genres.length+' genres</option>' : ""}
-          ${choices.map(g => '<option' + (filters.genres.length === 1 && genre === g ? ' selected' : '') + '>' + escapeHTML(g) + '</option>').join("")}
-        </select>
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg>
-      </label>
       <button class="list-filters" aria-label="Filters" aria-haspopup="dialog" aria-pressed="${!!count}">
         ${icon("sliders")}Filters${count ? ' · '+count : ''}
       </button>
@@ -1390,11 +1411,6 @@
         tools.querySelector(".list-filters").focus({preventScroll:true});
       }
     });
-    tools.querySelector("select").onchange = e => {
-      listFilters[key] = {...filters, genres:e.target.value ? [e.target.value] : []};
-      refresh();
-      tools.querySelector("select").focus({preventScroll:true});
-    };
     return matches;
   }
 
@@ -3380,14 +3396,6 @@
       margin:0 30px 16px;color:#aaa;font-size:13px}
     @media(max-width:750px){.collection-tools {margin-inline:18px}}
     #profile-tools {margin:0;padding:16px var(--edge) 0}
-    .genre-picker {position:relative;min-width:0;max-width:48%}
-    .genre-picker select {appearance:none;-webkit-appearance:none;display:block;
-      width:100%;height:44px;padding:0 40px 0 16px;background:#191919;color:white;
-      border:1px solid #ffffff36;border-radius:999px;font:inherit;font-weight:600;
-      font-size:15px;cursor:pointer;color-scheme:dark}
-    .genre-picker select:focus-visible {outline:2px solid #9de0bd}
-    .genre-picker svg {pointer-events:none;position:absolute;right:15px;top:15px;
-      width:14px;height:14px;stroke:#9de0bd;stroke-width:2;fill:none;stroke-linecap:round}
     #profile-results {padding:20px var(--edge)}
     .profile-films {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(29%,128px),1fr));gap:18px 10px}
     .profile-films button {display:flex;flex-direction:column;gap:5px;text-align:left;font-size:12px;padding:0}

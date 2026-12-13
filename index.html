@@ -18,6 +18,10 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 
   <title>Frame — Find your next film</title>
+  <script>
+    // Frame restores its own movie and list positions.
+    if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+  </script>
 
   <link id="app-manifest" rel="manifest">
 
@@ -3327,7 +3331,7 @@
 })();
 </script>
 
-<script src="./frame-live.js?v=23"></script>
+<script src="./frame-live.js?v=24"></script>
 </body>
 </html>
 
