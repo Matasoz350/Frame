@@ -2641,15 +2641,31 @@
   let noticeTimer;
   function watchedNotice(m){
     clearTimeout(noticeTimer);
-    $("#watched-notice")?.remove();
-    const bar=document.createElement("div");
-    bar.id="watched-notice";
-    bar.setAttribute("role","status");
-    bar.innerHTML=`<span>Watched · ${ehtml(m.title)}</span><button>Rate</button><button>Undo</button>`;
-    (filmDialog.open?filmDialog:document.body).append(bar);
+    const parent=filmDialog.open?filmDialog:document.body;
+    let bar=$("#watched-notice");
+    const replace=!!bar&&bar.parentElement===parent;
+    if(!replace){
+      bar?.remove();
+      bar=document.createElement("div");
+      bar.id="watched-notice";
+      bar.innerHTML='<span role="status" aria-atomic="true"></span><button>Rate</button><button>Undo</button>';
+      parent.append(bar);
+    }
+    const label=bar.firstElementChild;
+    const reduce=matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const start=replace?Number(getComputedStyle(bar).opacity):0;
+    bar.getAnimations().forEach(a=>a.cancel());
+    label.getAnimations().forEach(a=>a.cancel());
+    label.textContent="Watched · "+m.title;
+    if(replace&&!reduce){
+      label.animate([{opacity:.25,filter:"blur(5px)"},{opacity:1,filter:"blur(0px)"}],
+        {duration:185,easing:"ease-out"});
+    }
+    bar.animate([{opacity:start,offset:0,easing:"ease-out"},{opacity:1,offset:.06},
+      {opacity:1,offset:.9,easing:"ease-in-out"},{opacity:0,offset:1}],{duration:3000,fill:"forwards"});
     bar.children[1].onclick=()=>{bar.remove();review(m);};
     bar.lastChild.onclick=()=>{bar.remove();if(isWatched(m)) toggleWatched(m.id);if($("#profile-tabs")) drawCollection();};
-    noticeTimer=setTimeout(()=>bar.remove(),8000);
+    noticeTimer=setTimeout(()=>bar.remove(),3000);
     if($("#profile-tabs")) drawCollection();
   }
   function review(m){
@@ -2738,7 +2754,7 @@
   function collections(movie){
     const sets=journal.sets||{};
     const body=panel(movie?"Add to collection":"Collections",`<form class="new-set"><input aria-label="Collection name" placeholder="New collection" required maxlength="45"><button>Create</button></form>
-      ${Object.entries(sets).map(([id,s])=>`<button class="set-row" data-set="${ehtml(id)}"><img alt="" src="${ehtml(bank.get(s.ids[0])?.poster||PLACEHOLDER)}"><b>${ehtml(s.name)}</b><span>${movie?(s.ids.includes(movie.id)?"Added":"Add"):s.ids.length+" films"}</span></button>`).join("")||"<p>Create your first collection, then add films from More details.</p>"}`);
+      ${Object.entries(sets).map(([id,s])=>`<button class="set-row" data-set="${ehtml(id)}"><img alt="" src="${ehtml(bank.get(s.ids[0])?.poster||PLACEHOLDER)}"><b>${ehtml(s.name)}</b><span>${movie?(s.ids.includes(movie.id)?"Added":"Add"):s.ids.length+" films"}</span></button>`).join("")||"<p>Name your collection, then choose films from your library.</p>"}`);
     body.querySelector("form").onsubmit=ev=>{
       ev.preventDefault();
       const name=body.querySelector("input").value.trim();
@@ -2746,7 +2762,7 @@
       const id=crypto.randomUUID();
       (journal.sets||={})[id]={name,ids:movie?[movie.id]:[]};
       saveJournal();
-      if(movie)collections(movie);else editSet(id);
+      if(movie)collections(movie);else pickSetFilms(id);
     };
     body.querySelectorAll("[data-set]").forEach(b=>b.onclick=()=>{
       const id=b.dataset.set;
@@ -2757,13 +2773,17 @@
       saveJournal();collections(movie);
     });
   }
+  function pickSetFilms(id){
+    const s=journal.sets[id];
+    chooseTitles(s.ids,null,ids=>{s.ids=ids;saveJournal();editSet(id);},()=>editSet(id));
+  }
   function editSet(id){
     const s=journal.sets[id];
     const body=panel(s.name,`<div class="pills"><button>Add films</button><button>Rename</button><button>Delete</button></div>
       <p>The first poster is your cover.</p>
       ${byId(s.ids).map(m=>`<div class="set-row"><button data-film="${m.id}"><img alt="" src="${ehtml(m.poster)}">${ehtml(m.title)}</button><button data-cover="${m.id}">Cover</button><button data-remove="${m.id}">Remove</button></div>`).join("")}`,()=>collections());
     const [add,rename,del]=body.querySelectorAll(".pills button");
-    add.onclick=()=>chooseTitles(s.ids,null,ids=>{s.ids=ids;saveJournal();editSet(id);},()=>editSet(id));
+    add.onclick=()=>pickSetFilms(id);
     rename.onclick=()=>{const name=prompt("Collection name",s.name)?.trim();if(name){s.name=name.slice(0,45);saveJournal();editSet(id);}};
     del.onclick=()=>{if(confirm("Delete this collection? Your films stay in your library.")){delete journal.sets[id];saveJournal();collections();}};
     body.querySelectorAll("[data-cover],[data-remove]").forEach(b=>b.onclick=()=>{
@@ -2776,11 +2796,20 @@
   function chooseTitles(existing,limit,done,back){
     let ids=[...existing];
     const body=panel(limit?"Favorite four":"Add films",`<input placeholder="Search your library" aria-label="Search your library"><button class="mint"></button><div class="choose"></div>`,back);
+    body.classList.add("film-picker");
     const [q,save,box]=body.children;
+    body.append(save);
     const all=byId([...new Set([...ids,...savedMovies,...watchedRecords.keys(),...historyList().map(m=>m.id)])]);
     const update=()=>save.textContent="Save · "+ids.length+(limit?" / "+limit:"");
     function draw(){
-      box.innerHTML=all.filter(m=>m.title.toLowerCase().includes(q.value.toLowerCase())).map(m=>`<button aria-pressed="${ids.includes(m.id)}" data-choose="${m.id}">${ehtml(m.title)} · ${ehtml(m.year)}</button>`).join("")||"<p>Save or open films to add them here.</p>";
+      const query=q.value.trim().toLowerCase();
+      box.innerHTML=all.filter(m=>m.title.toLowerCase().includes(query)).map(m=>`
+        <button aria-pressed="${ids.includes(m.id)}" data-choose="${m.id}">
+          <span class="choice-art"><img loading="lazy" decoding="async" alt="" src="${ehtml((m.poster||PLACEHOLDER).replace("/w780/","/w342/"))}">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 10 3.5 3.5L15 7"/></svg></span>
+          <b>${ehtml(m.title)}</b><small>${ehtml(m.year)}</small>
+        </button>`).join("")||(query?"<p>No matching films.</p>":"<p>Save or open films to add them here.</p>");
+      box.scrollTop=0;
     }
     box.onclick=ev=>{
       const b=ev.target.closest("[data-choose]");
@@ -2802,9 +2831,17 @@
     const banner=journal.banner;
     if(/^data:image\/jpeg;base64,[\w+/=]+$/.test(banner))$(".pf-cover").style.backgroundImage='url("'+banner+'")';
     if(account) $("#pf-name").textContent=journal.display||account.base.name;
-    strip.innerHTML=`<div class="pills"><button>Stats</button><button>Collections</button><button>History</button><button>${icon("sliders")}Settings</button></div>
+    const paths=[
+      "M4 20v-7m8 7V4m8 16V9",
+      "M3 8h18v13H3zM5 5h14M8 2h8",
+      "M3 11a9 9 0 1 1 2.5 7.3M3 5v6h6m3-4v5l3 2"
+    ];
+    strip.innerHTML=`<button class="profile-settings" aria-label="Settings" title="Settings">${icon("sliders")}</button>
+      <div class="profile-links">${["Stats","Collections","History"].map((label,i)=>`
+        <button><svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[i]}"/></svg>${label}</button>`).join("")}</div>
       ${journal.four?.length?'<div class="four">'+posters(byId(journal.four))+'</div>':""}`;
-    strip.querySelectorAll(".pills button").forEach((btn,i)=>btn.onclick=[stats,()=>collections(),historyPanel,settings][i]);
+    strip.querySelector(".profile-settings").onclick=settings;
+    strip.querySelectorAll(".profile-links button").forEach((btn,i)=>btn.onclick=[stats,()=>collections(),historyPanel][i]);
   }
   function stats(){
     const films=[...watchedRecords.values()];
@@ -4273,9 +4310,9 @@
     .studio-body label.switch,.set-row,.set-row>button:first-child,.new-set {display:flex;gap:12px;align-items:center}
     .switch {justify-content:space-between}
     .switch input {width:23px;height:23px;accent-color:var(--mint)}
-    .studio-body :is(.mint,.quiet),.choose button,.new-set button,.retry-rack{
+    .studio-body :is(.mint,.quiet),.new-set button,.retry-rack{
       width:100%;padding:13px 15px;border-radius:14px;margin:6px 0;background:#ffffff0d;font-weight:600;color:white}
-    .studio-body .mint,.new-set button,.choose button[aria-pressed=true],.numbers button[aria-pressed=true]{background:var(--mint);color:#082116}
+    .studio-body .mint,.new-set button,.numbers button[aria-pressed=true]{background:var(--mint);color:#082116}
     .new-set button {width:auto}
     .set-row {width:100%;padding:12px 0;text-align:left;border-bottom:1px solid #ffffff14;font-size:14px}
     .set-row img {width:42px;height:63px;object-fit:cover;border-radius:6px;flex:none}
@@ -4297,7 +4334,45 @@
     .four .mini :is(b,small){display:none}
     .card-preview {max-width:230px;margin:0 auto 15px}
     .card-preview canvas {display:block;width:100%;border-radius:12px}
-    #studio-nav {padding:0 var(--edge) 16px}
+    #studio-nav {padding:0 var(--edge) 18px}
+    .pf-head {padding-bottom:22px}
+    .profile-settings {position:absolute;top:calc(12px + env(safe-area-inset-top));right:var(--edge);
+      display:grid;place-items:center;width:44px;height:44px;border-radius:50%;
+      background:#080808bb;border:1px solid #ffffff36;backdrop-filter:blur(16px)}
+    .profile-settings svg {width:21px;height:21px}
+    .profile-links {display:grid;grid-template-columns:1fr 1.35fr 1fr;max-width:570px;
+      background:linear-gradient(115deg,#18231f,#151817 48%,#171819);border:1px solid #ffffff14;border-radius:16px}
+    .profile-links button {position:relative;display:flex;align-items:center;justify-content:center;gap:7px;
+      min-height:58px;padding:0 2px;font-size:clamp(12px,3.3vw,15px);font-weight:600;border-radius:14px}
+    .profile-links button+button:before {content:"";position:absolute;left:0;height:22px;width:1px;background:#ffffff20}
+    .profile-links svg {width:19px;height:19px;fill:none;stroke:#a6e2bf;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+    .profile-links button:is(:hover,:focus-visible) {background:#ffffff09}
+    .studio-body.film-picker {display:flex;flex-direction:column;gap:14px;overflow:hidden;height:min(70dvh,740px);padding-block:14px}
+    #studio .film-picker :is(input,.mint) {margin:0;flex:none;font-size:16px}
+    .film-picker .choose {overflow:auto;overscroll-behavior:contain;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));
+      gap:18px 11px;align-content:start;flex:1;min-height:0;padding:3px;scrollbar-width:thin}
+    .choose p {grid-column:1/-1}
+    .choose button {display:flex;flex-direction:column;text-align:left;gap:4px;padding:0;min-width:0}
+    .choice-art {position:relative;width:100%;aspect-ratio:2/3;border-radius:10px;background:#222;margin-bottom:4px;overflow:hidden}
+    .choice-art img {width:100%;height:100%;object-fit:cover}
+    .choice-art svg {position:absolute;top:7px;right:7px;width:23px;height:23px;
+      border-radius:50%;border:1.5px solid #ffffffdf;background:#09090985;fill:none;stroke:transparent;stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round}
+    .choose [aria-pressed=true] .choice-art {outline:2px solid var(--mint)}
+    .choose [aria-pressed=true] svg {stroke:#0b2419;background:var(--mint);border-color:var(--mint)}
+    .choose b {font-size:13px;line-height:1.32;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+    .choose small {color:#b4b4ba;font-size:12px}
+    #studio .new-set input,#studio .new-set button {margin:0;font-size:16px;min-height:46px;min-width:0}
+    #studio .new-set button {flex:none}
+    .new-set {margin-bottom:14px}
+    @media(max-width:350px){.profile-links button{flex-direction:column;gap:4px;min-height:64px}}
+    @media(max-height:500px) and (orientation:landscape){
+      #studio:has(.film-picker){width:min(94vw,800px);max-height:96dvh}
+      .studio-body.film-picker {display:grid;grid-template-columns:1fr auto;grid-template-rows:auto minmax(0,1fr);gap:8px}
+      .film-picker .choose {grid-column:1/-1;grid-row:2;grid-template-columns:repeat(5,minmax(0,1fr))}
+      #studio .film-picker .mint {width:auto;grid-area:1/2}
+      #studio:has(.film-picker) header {padding-block:5px}
+    }
+
     .pills,.collection-tools {display:flex;gap:7px;align-items:center;overflow-x:auto;scrollbar-width:none}
     .pills button,.collection-tools .quick-pick,.collection-tools select {display:inline-flex;align-items:center;justify-content:center;gap:6px;
       white-space:nowrap;flex:none;border-radius:30px;background:#ffffff0b;border:1px solid #ffffff1f;color:#eee;font-size:13px;padding:9px 13px;font-weight:600;min-height:40px}
