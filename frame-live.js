@@ -2523,34 +2523,52 @@
   }, true);
   document.addEventListener("pointerdown", () => document.documentElement.classList.remove("keyboard-nav"), true);
 
-  // Slide only the current landscape card. Native vertical scrolling stays enabled.
+  // Drag one card, but remember the settled landscape layout for the whole feed.
   const widePhone = matchMedia("(orientation:landscape) and (max-height:550px) and (pointer:coarse)");
-  let expandedCard = null;
+  let wideVideo = read("wide-video", false) === true;
   let drag = null;
   let suppressTap = false;
 
-  function setWideVideo(card, expanded) {
-    card.classList.remove("wide-drag");
-    card.style.removeProperty("--drag-width");
-    card.classList.toggle("wide-video", expanded);
-    const toggle = card.querySelector(".wide-toggle");
-    toggle.setAttribute("aria-expanded", String(!expanded));
-    toggle.setAttribute("aria-label", expanded ? "Show movie details" : "Hide movie details");
-    expandedCard = expanded ? card : null;
+  function syncWideToggle(toggle) {
+    toggle.setAttribute("aria-expanded", String(!wideVideo));
+    toggle.setAttribute("aria-label", wideVideo ? "Show movie details" : "Hide movie details");
   }
 
-  function restorePanel() {
-    if (drag?.moving) setWideVideo(drag.card, false);
-    drag = null;
-    if (expandedCard) setWideVideo(expandedCard, false);
+  function syncWideFeed() {
+    feed.classList.toggle("wide-video", wideVideo);
+    feed.querySelectorAll(".wide-toggle").forEach(syncWideToggle);
   }
-  widePhone.addEventListener("change", restorePanel);
+
+  function endDrag(card) {
+    card.classList.remove("wide-drag");
+    card.style.removeProperty("--drag-width");
+  }
+
+  function setWideVideo(card, expanded) {
+    endDrag(card);
+    if (expanded === wideVideo) return;
+    wideVideo = expanded;
+    syncWideFeed();
+    write("wide-video", wideVideo);
+  }
+
+  function cancelSlide() {
+    if (drag?.moving) endDrag(drag.card);
+    drag = null;
+  }
+  syncWideFeed();
+  widePhone.addEventListener("change", cancelSlide);
   feed.addEventListener("scroll", () => {
-    const card = expandedCard || drag?.card;
-    if (card && Math.abs(feed.scrollTop - card.offsetTop) > 8) restorePanel();
+    if (drag && Math.abs(feed.scrollTop - drag.card.offsetTop) > 8) cancelSlide();
   }, {passive:true});
-  new MutationObserver(() => {
-    if ((expandedCard && !expandedCard.isConnected) || feed.hidden) restorePanel();
+  new MutationObserver(records => {
+    if (feed.hidden || (drag && !drag.card.isConnected)) cancelSlide();
+    for (const record of records) {
+      for (const node of record.addedNodes) {
+        const toggle = node.querySelector?.(".wide-toggle");
+        if (toggle) syncWideToggle(toggle);
+      }
+    }
   }).observe(feed, {childList:true, attributes:true, attributeFilter:["hidden"]});
 
   feed.addEventListener("pointerdown", e => {
@@ -2560,9 +2578,9 @@
     if (!card || Math.abs(card.offsetTop - feed.scrollTop) > 8) return;
     const panel = card.querySelector(".movie-info");
     const start = panel.getBoundingClientRect().left - card.getBoundingClientRect().left;
-    if (card !== expandedCard && !e.target.closest(".movie-info,.movie-actions,.wide-toggle")) return;
+    if (!wideVideo && !e.target.closest(".movie-info,.movie-actions,.wide-toggle")) return;
     drag = {card, id:e.pointerId, x:e.clientX, y:e.clientY, start, width:panel.offsetWidth,
-      expanded:card === expandedCard, time:e.timeStamp, moving:false};
+      expanded:wideVideo, time:e.timeStamp, moving:false};
   });
   feed.addEventListener("pointermove", e => {
     if (!drag || drag.id !== e.pointerId) return;
@@ -2605,7 +2623,7 @@
     const button = e.target.closest(".wide-toggle");
     if (button && widePhone.matches) {
       const card = button.closest(".movie");
-      setWideVideo(card, card !== expandedCard);
+      setWideVideo(card, !wideVideo);
     }
   }, true);
 
@@ -3419,8 +3437,18 @@
       .movie .poster,.movie .backdrop {inset:0;width:var(--media);height:100%;object-fit:contain}
       .movie .backdrop {object-fit:cover;filter:blur(32px) brightness(.42)}
       .movie::after {display:none}
-      .movie .feed-player {inset:0 auto 0 0;width:var(--media);background:#000;grid-template-columns:minmax(0,1fr)}
-      .movie .feed-player iframe {height:auto;aspect-ratio:16/9;max-height:100%;width:100%}
+      /* Keep the iframe out of grid sizing as the drawer changes the available width. */
+      .movie .feed-player {inset:0 auto 0 0;display:block;height:100%;background:#000;container-type:size}
+      .movie .feed-player iframe {
+        position:absolute;inset:0;margin:auto;min-width:0;min-height:0;
+        width:100%;height:100%;max-width:100%;max-height:100%
+      }
+      @supports (width:1cqw) and (container-type:size) {
+        .movie .feed-player iframe {
+          width:min(100%,calc(100cqh * 16 / 9));
+          height:min(100%,calc(100cqw * 9 / 16))
+        }
+      }
       .movie .trailer-countdown {top:10px;left:10px;font-size:10px;padding:7px 11px 9px}
       .movie .movie-info {inset:0 0 0 var(--media);display:flex;flex-direction:column;align-items:flex-start;
         padding:clamp(10px,4dvh,22px) 14px 10px 18px;background:#101012;border-left:1px solid #ffffff12}
@@ -3443,7 +3471,7 @@
         padding:0 10px;border-radius:22px}
       .movie .movie-actions {display:flex;right:12px;bottom:10px;gap:5px}
       .movie {--stage:var(--media);--slide:360ms cubic-bezier(.22,.75,.22,1)}
-      .movie.wide-video {--stage:100%}
+      .wide-video .movie:not(.wide-drag) {--stage:100%}
       .movie.wide-drag {--stage:var(--drag-width);--slide:0s}
       .movie .poster,.movie .backdrop,.movie .feed-player {
         width:var(--stage);transition:width var(--slide), opacity .4s ease}
@@ -3451,7 +3479,7 @@
         transition:left var(--slide)}
       .movie .movie-actions {right:calc(var(--buttons-edge,12px) + var(--media) - var(--stage));
         transition:right var(--slide)}
-      .movie.wide-video:not(.wide-drag) :is(.movie-info,.movie-actions) {
+      .wide-video .movie:not(.wide-drag) :is(.movie-info,.movie-actions) {
         visibility:hidden;transition:left var(--slide),right var(--slide),visibility 0s 360ms}
       .movie .wide-toggle {display:grid;place-items:center;position:absolute;z-index:2;
         top:50%;left:var(--stage);transform:translate(-100%,-50%);width:38px;height:62px;
