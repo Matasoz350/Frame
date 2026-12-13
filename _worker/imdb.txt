@@ -1,0 +1,33 @@
+    // IMDb scores via OMDb
+    if (url.pathname.startsWith("/imdb/")) {
+      const id = url.pathname.slice(6);
+      if (!/^tt[0-9]{7,10}$/.test(id)) return reply({error:"Invalid IMDb ID"},400);
+      const key = env.OMDB_API_KEY?.trim();
+      if (!key) return reply({error:"OMDB_API_KEY missing"},503);
+      const cacheKey = new Request(url.origin + "/imdb/" + id);
+      try {
+        const cached = await caches.default.match(cacheKey);
+        if (cached) return cached;
+      } catch {}
+      try {
+        const endpoint = new URL("https://www.omdbapi.com/");
+        endpoint.searchParams.set("i",id);
+        endpoint.searchParams.set("apikey",key);
+        const res = await fetch(endpoint,{signal:AbortSignal.timeout(6000),redirect:"error"});
+        const data = await res.json();
+        if (!res.ok || data.Response !== "True" || data.imdbID !== id) {
+          if (/limit/i.test(data.Error || "")) return reply({error:"OMDb daily limit"},429);
+          if (/key/i.test(data.Error || "")) return reply({error:"Check OMDb key activation"},503);
+          return reply({error:"Rating unavailable"},502);
+        }
+        const score = Number(data.imdbRating);
+        const imdbRating = score >= 1 && score <= 10 ? score : null;
+        const result = reply({imdbID:id,imdbRating},200,{
+          "Cache-Control":"public, max-age=" + (imdbRating ? 86400 : 3600)
+        });
+        ctx.waitUntil(caches.default.put(cacheKey,result.clone()).catch(()=>{}));
+        return result;
+      } catch {
+        return reply({error:"OMDb unavailable"},502);
+      }
+    }

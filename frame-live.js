@@ -928,9 +928,9 @@
   async function hydrateVisible(id) {
     const movie = bank.get(id);
     if (!movie?.tmdbId) return;
-    if (movie.loaded) return refreshRuntime(movie);
+    if (movie.loaded) { loadRating(movie); return refreshRuntime(movie); }
     try {
-      await fullMovie(movie);
+      loadRating(await fullMovie(movie));
     } catch {
       refreshRuntime(movie, true);
     }
@@ -1309,20 +1309,56 @@
     // Deliberately preserve history and source page cursors.
   };
 
+  // Keep the discovery scores separate so filters and ordering stay stable.
+  const scores = new Map(), ratingRequests = new Map();
+  let pauseRatingsUntil = 0;
+  function displayScore(movie) {
+    const cached = scores.get(movie.id);
+    return cached?.expires > Date.now() ? cached : movie;
+  }
+
+  async function loadRating(movie) {
+    const key = movie.imdbId;
+    if (!/^tt[0-9]{7,10}$/.test(key) || !Number.isSafeInteger(movie.id) ||
+        pauseRatingsUntil > Date.now() || scores.get(movie.id)?.expires > Date.now()) return;
+    if (ratingRequests.has(key)) return ratingRequests.get(key);
+    const task = api("/imdb/" + key).then(data => {
+      const rating = data.imdbRating;
+      if (data.imdbID !== key || !Number.isFinite(rating) || rating < 1 || rating > 10) return;
+      scores.set(movie.id,{rating,ratingSource:"IMDb",expires:Date.now()+86400000});
+      for (const row of document.querySelectorAll('[data-score-id="'+movie.id+'"]')) {
+        if (row.classList.contains("tile-score")) {
+          row.textContent="IMDb "+rating.toFixed(1);
+          continue;
+        }
+        const badge=row.querySelector(".tmdb-score, .imdb");
+        badge.className="imdb";
+        badge.textContent="IMDb";
+        row.querySelector(".rating").textContent=rating.toFixed(1);
+        row.querySelector(".out-of").hidden=false;
+      }
+    }).catch(error=>{
+      if (/daily limit/i.test(error.message)) pauseRatingsUntil=Date.now()+3600000;
+      else if (/endpoint not found|key activation|OMDB_API_KEY/i.test(error.message)) pauseRatingsUntil=Date.now()+60000;
+    }).finally(()=>ratingRequests.delete(key));
+    ratingRequests.set(key,task);
+    return task;
+  }
+
   movieMetadata = function (movie) {
-    const tmdb = movie.ratingSource === "TMDB";
+    const score = displayScore(movie);
+    const tmdb = score.ratingSource === "TMDB";
     const runtime = movie.tmdbId && !movie.loaded
       ? "Runtime loading…"
       : minutesLabel(movie.runtime);
 
     return `
-      <div class="metadata">
+      <div class="metadata" data-score-id="${Number(movie.id)}">
         <span class="${tmdb ? "tmdb-score" : "imdb"}">
           ${tmdb ? "TMDB" : "IMDb"}
         </span>
-        <strong class="rating">${ratingLabel(movie)}</strong>
-        ${Number.isFinite(movie.rating)
-          ? '<span class="out-of">/ 10</span>' : ""}
+        <strong class="rating">${ratingLabel(score)}</strong>
+        <span class="out-of" ${Number.isFinite(score.rating) ? "" : "hidden"}>/ 10</span>
         <span class="movie-year">${escapeHTML(movie.year || "TBA")}</span>
         <span class="runtime">${icon("clock")}${runtime}</span>
       </div>
@@ -1330,14 +1366,14 @@
   };
 
   movieTile = function (movie) {
+    const score = displayScore(movie);
     return `
       <button class="movie-tile" data-details="${movie.id}">
         <img ${posterAttributes(movie)}
           alt="${escapeHTML(movie.title)} poster" loading="lazy">
         <strong>${escapeHTML(movie.title)}</strong>
         <small>
-          ${movie.ratingSource === "TMDB" ? "TMDB" : "IMDb"}
-          ${ratingLabel(movie)} · ${escapeHTML(movie.year || "TBA")}
+          <span class="tile-score" data-score-id="${Number(movie.id)}">${score.ratingSource === "TMDB" ? "TMDB" : "IMDb"} ${ratingLabel(score)}</span> · ${escapeHTML(movie.year || "TBA")}
           ${movie.runtime ? " · " + minutesLabel(movie.runtime) : ""}
         </small>
       </button>
@@ -2037,6 +2073,7 @@
     }
     updateSave();
     save.onclick = () => { saveMovie(movie.id); updateSave(); };
+    loadRating(movie);
     showCast(movie, extras);
     showDetailTrailer(movie, $(".detail-trailer"));
   }
@@ -2094,8 +2131,7 @@
         <p>Discover movies from TMDB with a feed influenced by your watchlist.</p>
         <p>Fresh feeds exclude saved movies and films already viewed
           on this browser. Returning to a feed keeps your place.</p>
-        <p>New movie ratings come from TMDB, not IMDb.
-          Historical watchlist entries keep their original IMDb ratings.</p>
+        <p>IMDb ratings via <a href="https://www.omdbapi.com/" target="_blank" rel="noopener noreferrer">OMDb</a> (CC BY-NC 4.0) appear as films are opened or viewed. TMDB provides fallback ratings, filters and ranking. Older saved titles may show historical IMDb scores.</p>
         <p>Guest lists and viewing history stay on this device. Signed-in accounts sync your watchlist, watched films and favorite actors.</p>
         <p><a href="https://www.themoviedb.org" target="_blank"
           rel="noopener noreferrer">Movie data and images: TMDB</a></p>
