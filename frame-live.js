@@ -87,8 +87,8 @@
   }
   function collection(name) {
     const compact = m => {
-      const {id,title,year,poster,originalTitle,releaseDate,rating,runtime,watchedAt,genres,tmdbId,ratingSource} = m;
-      return {id,title,year,poster:poster===PLACEHOLDER?"":poster,originalTitle,releaseDate,rating,runtime,watchedAt,genres,tmdbId,ratingSource};
+      const {id,title,year,poster,originalTitle,releaseDate,rating,runtime,watchedAt,genres,tmdbId,imdbId,ratingSource} = m;
+      return {id,title,year,poster:poster===PLACEHOLDER?"":poster,originalTitle,releaseDate,rating,runtime,watchedAt,genres,tmdbId,imdbId,ratingSource};
     };
     return {name,saved:[...savedMovies].map(id=>compact(bank.get(id)||{id})),
       watched:[...watchedRecords.values()].map(compact),
@@ -943,6 +943,8 @@
         ? state.error
         : state.more
           ? (state.minimum && !state.items.length ? "No matches in this batch. Try more films or lower the IMDb minimum." : "Keep discovering.")
+          : ["watchlist","watched"].includes(state.view) && !state.items.length && libraryTools.message
+            ? libraryTools.message
           : ["watchlist","watched"].includes(state.view) && !state.items.length && search.value.trim()
             ? "No films match your search. Try another title or genre."
           : state.view === "watched"
@@ -1298,7 +1300,40 @@
   }
 
   // Share each list's selection between its main view and Profile.
-  const listGenres = { watchlist: "", watched: "" };
+  const listFilters = {watchlist: defaultFilters(), watched: defaultFilters()};
+  const checkedFilms = new Map();
+
+  function matchesLibrary(movie, filters) {
+    const year = Number(movie.year);
+    if (filters.yearFrom && !(year >= filters.yearFrom)) return false;
+    if (filters.yearTo && !(year > 0 && year <= filters.yearTo)) return false;
+    if (filters.runtime !== 999 && !(movie.runtime > 0 && movie.runtime <= filters.runtime)) return false;
+    return !filters.rating || displayScore(movie).rating >= filters.rating;
+  }
+
+  // Load missing metadata in small batches only while this list is visible.
+  function checkLibrary(tools, key, pending, filters) {
+    clearTimeout(tools.checkTimer);
+    const token = tools.checkToken = {};
+    if (!pending.length) return;
+    tools.checkTimer = setTimeout(async () => {
+      const visible = () => token === tools.checkToken && tools.isConnected && !tools.hidden &&
+        listFilters[key] === filters && (tools !== libraryTools || !filmDialog.open);
+      if (!visible()) return;
+      await Promise.all(pending.slice(0,4).map(async movie => {
+        try {
+          const needsRuntime = filters.runtime !== 999 && !movie.runtime;
+          const film = needsRuntime || !movie.imdbId ? await fullMovie(movie) : movie;
+          if (filters.rating && (filters.runtime === 999 || (film.runtime > 0 && film.runtime <= filters.runtime)))
+            await loadRating(film);
+        } catch { /* Leave unavailable values out of constrained results. */ }
+        checkedFilms.set(movie.id, {rating:!!filters.rating, until:Date.now()+60000});
+      }));
+      if (!visible()) return;
+      if (tools === libraryTools) render();
+      else drawCollection();
+    }, 180);
+  }
   const libraryTools = document.createElement("div");
   libraryTools.className = "collection-tools";
   libraryTools.hidden = true;
@@ -1307,25 +1342,56 @@
   function filterCollection(key, all, tools, refresh, query = "") {
     const genresOf = movie => (movie.genres || []).map(normalizedGenre);
     const choices = [...new Set(all.flatMap(genresOf))].filter(Boolean).sort();
-    if (!choices.includes(listGenres[key])) listGenres[key] = "";
-    const genre = listGenres[key];
-    const matches = all.filter(movie =>
-      (!genre || genresOf(movie).includes(genre)) &&
+    const filters = listFilters[key];
+    filters.genres = filters.genres.filter(g => choices.includes(g));
+    const genre = filters.genres[0];
+    const count = [genre, filters.rating, filters.runtime !== 999, filters.yearFrom || filters.yearTo].filter(Boolean).length;
+    const candidates = all.filter(movie =>
+      (!genre || genresOf(movie).some(g => filters.genres.includes(g))) &&
       (!query || [movie.title, movie.director, ...(movie.genres || []), ...(movie.cast || [])]
         .join(" ").toLowerCase().includes(query))
-    );
+    ).map(movie => bank.get(movie.id) || movie);
+    const pending = candidates.filter(movie => {
+      const checked = checkedFilms.get(movie.id);
+      if (checked?.until > Date.now() && (!filters.rating || checked.rating)) return false;
+      if (filters.yearFrom && !(Number(movie.year) >= filters.yearFrom)) return false;
+      if (filters.yearTo && !(movie.year > 0 && movie.year <= filters.yearTo)) return false;
+      if (filters.runtime !== 999 && movie.runtime > filters.runtime) return false;
+      if (filters.runtime !== 999 && !movie.runtime && movie.tmdbId && !movie.loaded) return true;
+      return filters.rating && (movie.tmdbId || movie.imdbId) && !displayScore(movie).rating &&
+        !(scores.get(movie.id)?.expires > Date.now()) && pauseRatingsUntil <= Date.now();
+    });
+    checkLibrary(tools, key, pending, filters);
+    const matches = candidates.filter(movie => matchesLibrary(movie, filters));
+    const missing = candidates.some(m => (filters.rating && !displayScore(m).rating) ||
+      (filters.runtime !== 999 && !m.runtime));
+    tools.message = pending.length ? "Checking films…" : count && all.length ?
+      "No matches. Try adjusting your filters." + (missing ? " Some films have missing ratings or durations." : "") : "";
     tools.hidden = !all.length;
     tools.innerHTML = `
       <label class="genre-picker">
         <select aria-label="Filter ${key === "watched" ? "watched movies" : "watchlist"} by genre">
           <option value="">All genres</option>
-          ${choices.map(g => '<option' + (genre === g ? ' selected' : '') + '>' + escapeHTML(g) + '</option>').join("")}
+          ${filters.genres.length > 1 ? '<option disabled selected>'+filters.genres.length+' genres</option>' : ""}
+          ${choices.map(g => '<option' + (filters.genres.length === 1 && genre === g ? ' selected' : '') + '>' + escapeHTML(g) + '</option>').join("")}
         </select>
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg>
       </label>
-      <span role="status">${matches.length} ${matches.length === 1 ? "film" : "films"}</span>`;
+      <button class="list-filters" aria-label="Filters" aria-haspopup="dialog" aria-pressed="${!!count}">
+        ${icon("sliders")}Filters${count ? ' · '+count : ''}
+      </button>
+      <span role="status">${pending.length ? "Checking…" : matches.length + (matches.length === 1 ? " film" : " films")}</span>`;
+    const trigger = tools.querySelector(".list-filters");
+    trigger.onclick = () => openFilters({
+      title:key === "watched" ? "Watched" : "Watchlist", choices, getTrigger:() => tools.querySelector(".list-filters"), values:filters,
+      apply(next) {
+        listFilters[key] = next;
+        refresh();
+        tools.querySelector(".list-filters").focus({preventScroll:true});
+      }
+    });
     tools.querySelector("select").onchange = e => {
-      listGenres[key] = e.target.value;
+      listFilters[key] = {...filters, genres:e.target.value ? [e.target.value] : []};
       refresh();
       tools.querySelector("select").focus({preventScroll:true});
     };
@@ -1558,17 +1624,12 @@
   $(".navigation").append(peopleNav);
   const filmDialog = $("#details-dialog");
   const contentPane = $("#details-content");
-  const profileBack = document.createElement("button");
-  profileBack.className = "profile-back";
-  profileBack.innerHTML = icon("arrow") + "Back";
-  profileBack.onclick = () => filmDialog.close();
-  filmDialog.prepend(profileBack);
   const stack = [];
   const previous = document.createElement("button");
-  previous.className = "close-button actor-back";
+  previous.className = "back-pill actor-back";
   previous.hidden = true;
   previous.setAttribute("aria-label","Back");
-  previous.innerHTML = icon("arrow");
+  previous.innerHTML = icon("arrow") + "Back";
   filmDialog.prepend(previous);
 
   function pushPage() {
@@ -1598,12 +1659,18 @@
     contentPane.scrollTop = page.top;
     page.strips.forEach(([el,x]) => el.scrollLeft=x);
   };
+  filmDialog.addEventListener("close", () => {
+    if ($("#filters").parentElement === filmDialog) closeFilters();
+  });
   filmDialog.addEventListener("cancel", e => {
+    if (!$("#filters").hidden) { e.preventDefault(); closeFilters(); return; }
     if (stack.length) {e.preventDefault();previous.click();}
   });
   filmDialog.addEventListener("close",()=>{ $(".people")?.dispose?.();
     for(const entry of stack) entry.nodes.forEach(node=>node.dispose?.());
-    stack.length=0;previous.hidden=true; });
+    stack.length=0;previous.hidden=true;
+    if (view === "watchlist" || view === "watched") render();
+  });
   function syncHearts() {
     for (const button of contentPane.querySelectorAll("[data-actor]")) {
       const liked = favoriteActors.has(button.dataset.actor);
@@ -1676,6 +1743,7 @@
     });
     box.innerHTML = items.length ? '<div class="profile-films">'+items.reverse().map(m=>
       '<button data-library="'+Number(m.id)+'"><img loading="lazy" alt="" src="'+escapeHTML(m.poster)+'"><b>'+escapeHTML(m.title)+'</b><small>'+escapeHTML(m.year)+'</small></button>').join("")+'</div>' :
+      tools.message ? '<div class="pf-empty">'+tools.message+'</div>' :
       '<div class="pf-empty">'+(selectedList?eyeIcon:icon("heart"))+'<b>'+(selectedList?"No watched films yet":"Your watchlist is empty")+'</b><span>'+
       (selectedList?"Mark a film as watched to find it here.":"Tap the heart on a film to save it here.")+'</span></div>';
     box.querySelectorAll("[data-library]").forEach(b=>b.onclick=()=>{pushPage();openDetails(Number(b.dataset.library));});
@@ -1733,7 +1801,7 @@
     const original=currentPicture();
     const form=document.createElement("form");
     form.className="pf-form pf-editor";
-    form.innerHTML='<button type="button" class="pf-return">‹ &nbsp; Profile</button><h2>Profile picture</h2>'+
+    form.innerHTML='<button type="button" class="pf-return back-pill">'+icon("arrow")+'Back</button><h2>Profile picture</h2>'+
       '<label class="pf-picker"><input id="pf-photo" type="file" accept="image/*"><span class="pf-preview"></span><span>Choose a photo</span></label>'+
       '<p role="status"></p><button class="primary" type="submit" disabled>Save picture</button>'+
       '<button type="button" class="pf-cancel">Cancel</button>';
@@ -1781,7 +1849,7 @@
     const form=document.createElement("form");
     form.className="pf-form";
     const title=signed&&!migrate?"Your account":migrate?"Set a password":create?"Create account":"Sign in";
-    form.innerHTML='<button type="button" class="pf-return">‹ &nbsp; Profile</button><h2>'+title+'</h2>'+
+    form.innerHTML='<button type="button" class="pf-return back-pill">'+icon("arrow")+'Back</button><h2>'+title+'</h2>'+
       (signed&&!migrate?'<p>'+escapeHTML(account.base.name)+'</p><button type="button" id="pf-edit">Change profile picture</button><br>'+
         (legacy?'<button id="pf-upgrade" class="primary" type="button">Copy lists to a password account</button>':'')+
         '<button type="button" id="pf-out">Sign out</button>':
@@ -1975,8 +2043,8 @@
         <div class="person-label film-label">Known for</div>
         <div class="cast-strip person-films"></div>
         <p class="person-status">Loading credits…</p>
-        <div class="film-links">${/^\d+$/.test(key) ? '<a target="_blank" rel="noopener" href="https://www.themoviedb.org/person/'+key+'">TMDB profile ↗</a>' : ""}
-          <a target="_blank" rel="noopener" href="https://www.imdb.com/find/?s=nm&q=${encodeURIComponent(p.name)}">IMDb ↗</a>
+        <div class="film-links">${/^\d+$/.test(key) ? '<a target="_blank" rel="noopener" href="https://www.themoviedb.org/person/'+key+'">TMDB profile</a>' : ""}
+          <a target="_blank" rel="noopener" href="https://www.imdb.com/find/?s=nm&q=${encodeURIComponent(p.name)}">IMDb</a>
         </div>
       </div>`;
     syncHearts();
@@ -2089,7 +2157,7 @@
         const source=document.createElement("a");
         source.href="https://en.wikipedia.org/wiki/"+encodeURIComponent(title);
         source.target="_blank";source.rel="noopener";
-        source.textContent="Wikipedia ↗";
+        source.textContent="Wikipedia";
         bio.append(source);
       } else bio.textContent = p.film?.role ? [p.film.role,p.film.name].join(" · ") : "Biography unavailable.";
     });
@@ -2198,10 +2266,10 @@
         <footer class="film-footer">
           ${movie.releaseDate ? '<p>' + escapeHTML(releaseLabel(movie)) + '</p>' : ""}
           <div class="film-links">
-            <a href="${escapeHTML(imdbURL)}" target="_blank" rel="noopener noreferrer">IMDb ↗</a>
-            <a href="https://letterboxd.com/search/films/${encodeURIComponent(movie.title)}/" target="_blank" rel="noopener noreferrer">Letterboxd ↗</a>
+            <a href="${escapeHTML(imdbURL)}" target="_blank" rel="noopener noreferrer">IMDb</a>
+            <a href="https://letterboxd.com/search/films/${encodeURIComponent(movie.title)}/" target="_blank" rel="noopener noreferrer">Letterboxd</a>
             ${movie.tmdbId ? '<a href="https://www.themoviedb.org/movie/' + Number(movie.tmdbId) +
-              '" target="_blank" rel="noopener noreferrer">TMDB ↗</a>' : ""}
+              '" target="_blank" rel="noopener noreferrer">TMDB</a>' : ""}
           </div>
         </footer>
       </div>`;
@@ -2933,7 +3001,7 @@
     button.hidden = false;
     button.onclick = () => {
       if (playback?.host === host) return stopTrailer();
-      button.innerHTML = icon("close") + "Close";
+      button.innerHTML = '<span class="return-arrow">'+icon("arrow")+'</span>Back';
       button.setAttribute("aria-expanded", "true");
       host.hidden = false;
       playTrailer(movie, host, true, true);
@@ -3150,10 +3218,6 @@
       padding-bottom:calc(30px + env(safe-area-inset-bottom));
       --edge:max(17px, (100% - 900px) / 2);
     }
-    .film-page #close-details {
-      top:calc(12px + env(safe-area-inset-top));right:16px;z-index:3;
-      background:#080808b8;backdrop-filter:blur(16px);border:1px solid #ffffff36;
-    }
     .film-page .details-body {padding:calc(64px + env(safe-area-inset-top)) 24px;text-align:center}
     .film-hero {position:relative;isolation:isolate;display:flex;align-items:end;
       min-height:clamp(310px,46dvh,520px);padding:calc(98px + env(safe-area-inset-top)) var(--edge) 0}
@@ -3215,9 +3279,6 @@
       .film-actions button {flex-direction:column;border-radius:12px}
     }
 
-    .film-page .actor-back {top:calc(12px + env(safe-area-inset-top));left:16px;right:auto;z-index:3;
-      background:#080808bb;backdrop-filter:blur(16px);border:1px solid #ffffff36}
-    .actor-back svg {transform:rotate(180deg)}
     .cast-tile {position:relative;cursor:pointer}
     .open-person {position:absolute;inset:0;width:100%;touch-action:pan-x pan-y}
     .cast-photo button {z-index:1}
@@ -3271,19 +3332,55 @@
     #profile-tabs {display:flex;border-bottom:1px solid #272727;padding:0 var(--edge)}
     #profile-tabs button {display:grid;justify-items:center;flex:1;padding:10px 0 12px;gap:7px;color:#999;font-size:11px;border-bottom:2px solid transparent}
     #profile-tabs button[aria-pressed=true] {border-color:white;color:white}
-    .profile-back,.film-page:has(.frame-profile) #close-details {display:none}
-    .film-page:has(.frame-profile) .profile-back {
-      display:inline-flex;position:absolute;align-items:center;gap:7px;z-index:3;
-      top:calc(12px + env(safe-area-inset-top));left:16px;min-height:44px;
-      border-radius:999px;background:#080808b8;backdrop-filter:blur(16px);
+    .back-pill,.pf-form button.pf-return.back-pill {
+      display:inline-flex;align-items:center;gap:7px;min-height:44px;margin:0;
+      border-radius:999px;background:#080808bb;backdrop-filter:blur(16px);
       border:1px solid #ffffff36;padding:0 16px 0 12px;color:#fff;font-size:15px;font-weight:600
     }
-    .profile-back svg {width:21px;height:21px;transform:rotate(180deg)}
+    .back-pill span,.return-arrow {display:flex}
+    .back-pill svg,.return-arrow svg {width:21px;height:21px;transform:rotate(180deg)}
+    #details-dialog > .back-pill,.pf-form button.pf-return.back-pill {
+      position:absolute;top:calc(12px + env(safe-area-inset-top));left:16px;z-index:3
+    }
+    #details-dialog:has(.actor-back:not([hidden]),.pf-return,#filters:not([hidden])) #close-details {display:none}
+    #details-dialog:not(.film-page) #details-content {padding-top:calc(56px + env(safe-area-inset-top))}
+    #details-content a[target="_blank"]::after {
+      content:"";display:inline-block;width:.92em;height:.92em;margin-left:.25em;vertical-align:-.05em;
+      background:center/contain no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23ddd' stroke-width='2' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M3 13 13 3M5 3h8v8'/%3E%3C/svg%3E")
+    }
+    #filters {width:min(440px,100%);background:#101011;padding:0 22px;
+      overscroll-behavior:contain;color:#fff;scroll-padding-block:82px 100px}
+    #filters .panel-header {position:sticky;top:0;z-index:2;align-items:center;
+      padding:calc(12px + env(safe-area-inset-top)) 0 12px;background:#101011f5;backdrop-filter:blur(16px)}
+    #reset-filters {color:#9fe0bf;font-size:15px;font-weight:600;min-height:44px;padding:0 6px}
+    #filters-title {margin:10px 0 0;font:800 28px Manrope,sans-serif;letter-spacing:-1px}
+    #filters .field-label {margin:20px 0 12px;padding-top:18px;border-top:1px solid #ffffff17;font-size:16px;font-weight:600}
+    #filters .field-label small,#filters .year-sliders label {font-size:12px;color:#aaa;font-weight:500}
+    #filters output {padding:6px 10px;background:#99dab714;color:#a6e2bf;border-radius:10px;font-size:13px}
+    #genres {gap:7px}
+    #genres button {border-radius:24px;padding:9px 13px;font-size:13px;min-height:38px;color:#ddd;background:#1a1a1c}
+    #genres button.selected {background:#a6e2bf;border-color:#a6e2bf;color:#091910;font-weight:600}
+    #filters input[type=range] {height:32px;accent-color:#a6e2bf}
+    #filters .range-ends {font-size:11px;color:#aaa}
+    #filters .filter-footnote {font-size:12px;color:#aaa;line-height:1.55;margin:20px 0 0}
+    .filter-actions {position:sticky;bottom:0;padding:16px 0 calc(16px + env(safe-area-inset-bottom));
+      background:#101011f5;backdrop-filter:blur(16px)}
+    #apply-filters {margin:0;border-radius:25px;min-height:48px;font-size:15px;background:#a6e2bf;color:#091910}
+    #filters.list-panel .live-credit {display:none}
+    #filters .live-credit {margin:0 0 calc(18px + env(safe-area-inset-bottom))}
+    #filters .panel-header .back-pill {flex:none}
+    .collection-tools {gap:8px;flex-wrap:wrap}
+    .collection-tools [role=status] {margin-left:auto;font-variant-numeric:tabular-nums}
+    .list-filters {display:inline-flex;align-items:center;justify-content:center;gap:6px;
+      height:44px;padding:0 13px;border-radius:24px;border:1px solid #ffffff36;
+      background:#191919;font-size:14px;font-weight:600;color:#fff}
+    .list-filters svg {width:17px;height:17px}
+    .list-filters[aria-pressed=true] {border-color:#a6e2bf88;color:#a6e2bf;background:#99dab711}
     .collection-tools {display:flex;flex:none;align-items:center;justify-content:space-between;
       margin:0 30px 16px;color:#aaa;font-size:13px}
     @media(max-width:750px){.collection-tools {margin-inline:18px}}
     #profile-tools {margin:0;padding:16px var(--edge) 0}
-    .genre-picker {position:relative;max-width:72%}
+    .genre-picker {position:relative;min-width:0;max-width:48%}
     .genre-picker select {appearance:none;-webkit-appearance:none;display:block;
       width:100%;height:44px;padding:0 40px 0 16px;background:#191919;color:white;
       border:1px solid #ffffff36;border-radius:999px;font:inherit;font-weight:600;
@@ -3304,7 +3401,6 @@
     .pf-form label {display:block;margin:20px 0}
     .pf-form label.pf-picker {display:flex;align-items:center;gap:14px;cursor:pointer;position:relative;width:fit-content}
     .pf-editor {text-align:center}
-    .pf-editor .pf-return {display:block}
     .pf-editor label.pf-picker {flex-direction:column;margin:32px auto 16px;color:#a6e2bf;font-weight:600}
     .pf-editor .pf-preview {width:min(52vw,208px);height:auto;aspect-ratio:1}
     .pf-editor .pf-preview svg {width:40%;height:40%}
