@@ -2390,32 +2390,13 @@
     document.getElementById("restart-button").click();
   }, true);
 
-  // Key by film ID to avoid confusing remakes or similarly named movies.
-  const vimeoByFilm = new Map([
-    ["tt4975722","1077673275"], // Moonlight
-    ["tt6710474","1077662206"], // Everything Everywhere All at Once
-    ["tt4925292","1082657904"], // Lady Bird
-    ["tt5649144","1078065918"], // The Florida Project
-    ["tt8772262","369339113"], // Midsommar
-    ["tt5727208","561643865"], // Uncut Gems
-    ["tt7784604","263069760"], // Hereditary
-    ["tt13238346","801628614"], // Past Lives
-    ["tt19770238","1086000341"], // Aftersun
-    ["tt9243804","869571583"], // The Green Knight
-    ["tt15239678","910158316"], // Dune: Part Two
-    ["tt15398776","839118796"], // Oppenheimer
-    ["tt3464902","152178357"], // The Lobster
-    ["tt0816692","1030871131"], // Interstellar
-    ["tt1375666","950470815"], // Inception
-    ["tt3783958","183324526"] // La La Land
-  ]);
   const trailerCache = new Map();
   async function trailerKeys(movie) {
     const details = await fullMovie(movie).catch(()=>movie);
     const {imdbId}=details;
     const videos=(details.trailerVideos || []).filter(t=>t.type==="Trailer")
       .sort((a,b)=>Number(!!b.official)-Number(!!a.official));
-    const vimeo=videos.find(t=>t.site==="Vimeo" && /^\d{5,12}$/.test(t.key))?.key || vimeoByFilm.get(imdbId);
+    const vimeo=videos.find(t=>t.site==="Vimeo" && /^\d{5,12}$/.test(t.key))?.key;
     const ids=videos.filter(t=>t.site==="YouTube").map(t=>t.key);
     if (/^tt\d+$/.test(imdbId || "")) {
       if (!trailerCache.has(imdbId)) {
@@ -2430,7 +2411,7 @@
       ids.push(...await trailerCache.get(imdbId));
     }
     const keys=[...new Set(ids.filter(id=>/^[\w-]{11}$/.test(id)))];
-    if(vimeo) keys.unshift("vimeo:"+vimeo);
+    if (!keys.length && vimeo) return ["vimeo:"+vimeo];
     return keys;
   }
 
@@ -2605,7 +2586,7 @@
     }, 500);
   }
 
-  async function playTrailer(movie, host, detail, manual, preloadKeys = null, backup = null) {
+  async function playTrailer(movie, host, detail, manual, preloadKeys = null) {
     // Reuse the same iframe on a tap, hold or timer completion.
     if (!detail && playback?.preparing && playback.host === host) {
       playback.request(manual);
@@ -2639,18 +2620,11 @@
       else if (session.manual) toast("Trailer unavailable for this film.");
     };
     try {
-      const keys = backup || preloadKeys || knownKeys || await trailerKeys(movie);
+      const keys = preloadKeys || knownKeys || await trailerKeys(movie);
       if (!valid()) return;
       if (!keys.length) return fail();
       if(keys[0].startsWith("vimeo:")) {
-        const fallback=()=>{
-          if(!valid()) return;
-          if(keys.length===1) return fail();
-          // Preserve the open details page and close button across providers.
-          session.detailHost=null;
-          playTrailer(movie,host,detail,manual,null,keys.slice(1));
-        };
-        return startVimeo(session,keys[0].slice(6),valid,fallback);
+        return startVimeo(session,keys[0].slice(6),valid,fail);
       }
       const YT = await youtube();
       if (!valid()) return;
