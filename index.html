@@ -959,41 +959,6 @@
       transform: translate(-50%, 0);
     }
 
-    #portrait-guard {
-      position: fixed;
-      inset: 0;
-      z-index: 100;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      padding: 30px;
-      background: #080808;
-      text-align: center;
-    }
-
-    #portrait-guard > svg {
-      width: 45px;
-      height: 65px;
-      margin-bottom: 15px;
-    }
-
-    #portrait-guard h2 {
-      font-family: "Manrope", sans-serif;
-      font-size: 25px;
-    }
-
-    #portrait-guard p {
-      color: #bbb;
-    }
-
-    #portrait-guard small {
-      max-width: 350px;
-      margin-top: 10px;
-      color: #777;
-      line-height: 1.7;
-    }
-
     @media (max-width: 850px) {
       body {
         grid-template-columns: 76px minmax(0, 1fr);
@@ -1387,6 +1352,7 @@
       <button class="back-pill" id="close-filters"><span data-icon="arrow"></span>Back</button>
       <button id="reset-filters">Reset</button>
     </div>
+    <div id="filter-options">
     <h2 id="filters-title">Feed filters</h2>
     <div class="field-label">Genres <small>Match any selected</small></div>
     <div id="genres"></div>
@@ -1470,6 +1436,7 @@
     </div>
 
     <p class="filter-footnote">Choose Any to include films with missing ratings or runtimes.</p>
+    </div>
     <footer class="filter-actions"><button class="primary" id="apply-filters">Apply filters</button></footer>
   </aside>
 
@@ -1479,21 +1446,6 @@
   </dialog>
 
   <div id="toast" role="status" aria-live="polite"></div>
-
-  <div id="portrait-guard" role="status" hidden>
-    <svg viewBox="0 0 48 64" fill="none" stroke="currentColor" stroke-width="2">
-      <rect x="10" y="3" width="28" height="56" rx="6"></rect>
-      <path d="M20 52h8"></path>
-    </svg>
-
-    <h2>Best held upright.</h2>
-    <p>Turn your phone vertically to continue.</p>
-
-    <small>
-      On iPhone, enable Portrait Orientation Lock in Control Center
-      for a fixed orientation.
-    </small>
-  </div>
 
   <script>
     "use strict";
@@ -1511,7 +1463,7 @@
       - Missing IMDb ratings are not replaced with another provider's ratings.
       - Posters and fonts require an internet connection.
       - Watchlist/preferences use browser localStorage.
-      - Orientation/zoom restrictions depend on browser support.
+      - Zoom restrictions depend on browser support.
     */
 
     const $ = selector => document.querySelector(selector);
@@ -2149,6 +2101,7 @@
             <h2>${escapeHTML(movie.title)}</h2>
 
             ${movieMetadata(movie)}
+            <div class="wide-summary"></div>
 
             <button
               class="details-button"
@@ -2844,7 +2797,7 @@
       $("#main").inert = true;
       $(".sidebar").inert = true;
 
-      panel.scrollTop = 0;
+      $("#filter-options").scrollTop = 0;
       $("#close-filters").focus({preventScroll:true});
     }
 
@@ -2858,11 +2811,9 @@
         $("#details-content").inert = false;
       }
 
-      updateOrientationGuard();
+      syncFilterFocus();
 
-      if ($("#portrait-guard").hidden) {
-        (trigger || $("#filter-button")).focus({preventScroll:true});
-      }
+      (trigger || $("#filter-button")).focus({preventScroll:true});
     }
 
     function resetFilters() {
@@ -3063,70 +3014,26 @@
       }
     });
 
-    /*
-      Portrait support.
-      A website cannot guarantee native orientation locking on every phone.
-    */
-
-    async function requestPortrait() {
-      if (!matchMedia("(pointer:coarse)").matches) return;
-
-      try {
-        if (screen.orientation?.lock) {
-          await screen.orientation.lock("portrait");
-        }
-      } catch {
-        // iOS and embedded browsers may reject orientation locking.
-      }
+    function syncFilterFocus() {
+      const open = !$("#filters").hidden;
+      $("#main").inert = open;
+      $(".sidebar").inert = open;
     }
-
-    function updateOrientationGuard() {
-      const orientation = screen.orientation?.type;
-
-      const landscape = orientation
-        ? orientation.startsWith("landscape")
-        : typeof window.orientation === "number"
-          ? Math.abs(window.orientation) === 90
-          : false;
-
-      const isPhone =
-        matchMedia("(pointer:coarse)").matches &&
-        Math.min(screen.width, screen.height) < 600;
-
-      const showGuard = isPhone && landscape;
-      const filtersOpen = !$("#filters").hidden;
-
-      const guard = $("#portrait-guard");
-      if (guard.hidden === showGuard) guard.hidden = !showGuard;
-      $("#main").inert = showGuard || filtersOpen;
-      $(".sidebar").inert = showGuard || filtersOpen;
-      $("#filters").inert = showGuard;
-
-      if (showGuard && $("#details-dialog").open) {
-        $("#details-dialog").close();
-      }
-    }
-
-    screen.orientation?.addEventListener("change", updateOrientationGuard);
-
-    window.addEventListener("orientationchange", () => {
-      setTimeout(updateOrientationGuard, 100);
-    });
 
     function restoreInteraction() {
       if (document.hidden) return;
       cancelTap();
-      updateOrientationGuard();
+      syncFilterFocus();
       requestAnimationFrame(() => {
-        if (!document.hidden) updateOrientationGuard();
+        if (!document.hidden) syncFilterFocus();
       });
     }
 
     window.addEventListener("pageshow", restoreInteraction);
     document.addEventListener("visibilitychange", restoreInteraction);
-    window.addEventListener("resize", updateOrientationGuard);
+    window.addEventListener("resize", syncFilterFocus);
 
-    document.addEventListener("pointerdown", requestPortrait, { once: true });
+
 
     /*
       Inline manifest: no additional manifest file is needed.
@@ -3154,7 +3061,7 @@
         start_url: location.href.split("#")[0],
         scope: new URL(".", location.href).href,
         display: "standalone",
-        orientation: "portrait-primary",
+        orientation: "any",
         background_color: "#080808",
         theme_color: "#080808",
         icons: [{
@@ -3191,7 +3098,7 @@
       shuffleCatalog();
       configureFilters();
       render();
-      updateOrientationGuard();
+      syncFilterFocus();
 
       const match = location.hash.match(/^#movie=(\d+)$/);
 
@@ -3221,11 +3128,6 @@
 
     body[data-view="feed"] #release-note {
       top: calc(98px + env(safe-area-inset-top, 0px));
-    }
-
-    #filters {
-      padding-top:
-        calc(26px + env(safe-area-inset-top, 0px));
     }
 
     dialog {
@@ -3331,7 +3233,7 @@
 })();
 </script>
 
-<script src="./frame-live.js?v=24"></script>
+<script src="./frame-live.js?v=25"></script>
 </body>
 </html>
 

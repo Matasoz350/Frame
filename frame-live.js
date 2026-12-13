@@ -863,7 +863,7 @@
 
   function recordVisible() {
     if (view !== "feed" || !activeState || displayedState !== activeState ||
-        document.hidden || !$("#portrait-guard").hidden || !feed.clientHeight) return;
+        document.hidden || !feed.clientHeight) return;
     const items = activeState.items;
     const at = Math.round(feed.scrollTop / feed.clientHeight);
     if (!items[at]) return;
@@ -911,11 +911,33 @@
 
 
       activeState.anchor = movie.id;
-      hydrateVisible(movie.id);
+      fillSummary(card, movie);
+      hydrateVisible(movie.id).finally(() => fillSummary(card, movie));
       // Warm only the next poster after the swipe settles.
       const next = card.nextElementSibling;
       if (next?.matches(".movie")) hydrateVisible(Number(next.dataset.id));
     }, 300);
+  }
+
+  function fillSummary(card, movie) {
+    const summary = card.querySelector(".wide-summary");
+    if (!summary || !card.isConnected || !summary.getClientRects().length) return;
+    const extras = filmExtras.get(movie.id);
+    const cast = (extras?.cast?.length ? extras.cast : (movie.cast || []).map(name => ({name}))).slice(0,3);
+    const signature = JSON.stringify([movie.overview,cast.map(p=>p.id || p.name)]);
+    if (summary.dataset.content === signature) return;
+    summary.dataset.content = signature;
+    summary.innerHTML = (movie.overview ? '<p>'+escapeHTML(movie.overview)+'</p>' : "") +
+      (cast.length ? '<div class="wide-cast">'+cast.map(person => {
+        const image = person.profile_path ? '<img loading="lazy" alt="" src="https://image.tmdb.org/t/p/w185'+escapeHTML(person.profile_path)+'">' : "";
+        return '<button aria-label="'+escapeHTML(person.name)+'">'+image+'<span>'+escapeHTML(person.name)+'</span></button>';
+      }).join("")+'</div>' : "");
+    summary.querySelectorAll("button").forEach((button,i) => {
+      button.onclick = () => {
+        noteActor(cast[i], movieFromCredit(movie,cast[i].character,extras));
+        showPerson(actorKey(cast[i]));
+      };
+    });
   }
 
   function refreshRuntime(movie, failed = false) {
@@ -2373,7 +2395,7 @@
   creditsButton.textContent = "About Frame · Movie data by TMDB";
   creditsButton.className = "live-credit";
   creditsButton.onclick = () => $("#about-button").click();
-  $("#filters").appendChild(creditsButton);
+  $("#filter-options").appendChild(creditsButton);
 
   document.addEventListener("click", event => {
     const watched = event.target.closest("[data-watched]");
@@ -2386,6 +2408,7 @@
 
   function onScroll() {
     if (!activeState) return;
+    fitFeed();
     rememberPosition();
 
     const target = view === "feed" ? feed : grid;
@@ -2423,178 +2446,22 @@
     }
   };
 
-  // If the original catalog is still loading, its initialization will
-  // call this renderer when ready. Otherwise start immediately.
-    /*
-   * Keep the feed position during phone rotation.
-   * Layout changes must not be treated as movie scrolling.
-   */
-  let phoneTurning = false;
-  let portraitPosition = null;
-  let rotationTimer = null;
-  let rotationVersion = 0;
-
-  function isPhoneDevice() {
-    return (
-      matchMedia("(pointer:coarse)").matches &&
-      Math.min(screen.width, screen.height) < 600
-    );
+  // Keep the existing card (and its live iframe) across changes in feed height.
+  let lastFeedHeight = feed.clientHeight;
+  function fitFeed() {
+    const height = feed.clientHeight;
+    if (!height || height === lastFeedHeight || view !== "feed") return;
+    lastFeedHeight = height;
+    if (!activeState || displayedState !== activeState) return;
+    const card = feed.children[activeState.visibleIndex ?? 0];
+    if (!card?.matches(".movie")) return;
+    cancelAlignment();
+    feed.scrollTo({top:card.offsetTop, behavior:"instant"});
+    scheduleSeen();
+    syncTrailer();
   }
-
-  function phoneIsLandscape() {
-    if (screen.orientation?.type) {
-      return screen.orientation.type.startsWith("landscape");
-    }
-
-    if (typeof window.orientation === "number") {
-      return Math.abs(window.orientation) === 90;
-    }
-
-    return matchMedia("(orientation: landscape)").matches;
-  }
-
-  const rememberBeforeRotationFix = rememberPosition;
-
-  rememberPosition = function () {
-    if (phoneTurning) return;
-    if (isPhoneDevice() && phoneIsLandscape()) return;
-
-    rememberBeforeRotationFix();
-
-    if (
-      displayedView === "feed" &&
-      displayedState &&
-      displayedState.anchor != null
-    ) {
-      portraitPosition = {
-        state: displayedState,
-        id: displayedState.anchor
-      };
-    }
-  };
-
-  const seenBeforeRotationFix = scheduleSeen;
-
-  scheduleSeen = function () {
-    if (
-      phoneTurning ||
-      (isPhoneDevice() && phoneIsLandscape())
-    ) {
-      clearTimeout(seenTimer);
-      return;
-    }
-
-    seenBeforeRotationFix();
-  };
-
-  // Replace the existing scroll listeners with guarded listeners.
-  const scrollBeforeRotationFix = onScroll;
-
-  feed.removeEventListener("scroll", onScroll);
-  grid.removeEventListener("scroll", onScroll);
-
-  onScroll = function () {
-    if (
-      phoneTurning ||
-      (isPhoneDevice() && phoneIsLandscape())
-    ) {
-      return;
-    }
-
-    scrollBeforeRotationFix();
-  };
-
-  feed.addEventListener("scroll", onScroll, { passive: true });
-  grid.addEventListener("scroll", onScroll, { passive: true });
-
-  function handlePhoneRotation() {
-    if (!isPhoneDevice()) return;
-
-    const landscape = phoneIsLandscape();
-
-    // Normal portrait resizing, such as Safari's toolbar, is ignored.
-    if (!landscape && !phoneTurning) return;
-
-    clearTimeout(rotationTimer);
-    clearTimeout(seenTimer);
-    const version = ++rotationVersion;
-
-    if (!phoneTurning) {
-      phoneTurning = true;
-
-      if (
-        activeState &&
-        view === "feed" &&
-        portraitPosition?.state !== activeState
-      ) {
-        portraitPosition = {
-          state: activeState,
-          id: activeState.anchor ?? activeState.items[0]?.id
-        };
-      }
-
-      if (
-        portraitPosition &&
-        portraitPosition.state === activeState
-      ) {
-        activeState.anchor = portraitPosition.id;
-      }
-    }
-
-    // Stay paused while the existing portrait warning is visible.
-    if (landscape) return;
-
-    rotationTimer = setTimeout(() => {
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          if (version !== rotationVersion) return;
-          if (phoneIsLandscape()) return;
-
-          const saved = portraitPosition;
-
-          if (
-            view === "feed" &&
-            saved &&
-            saved.state === activeState &&
-            saved.id != null
-          ) {
-            activeState.anchor = saved.id;
-
-            const card = feed.querySelector(
-              `.movie[data-id="${saved.id}"]`
-            );
-
-            if (card) {
-              // Never leave scrolling overrides pending across a suspended frame.
-              feed.scrollTo({top: card.offsetTop, behavior: "instant"});
-            }
-          }
-
-          // Allow rotation-related scroll events to finish first.
-          rotationTimer = setTimeout(() => {
-            if (version !== rotationVersion) return;
-            if (phoneIsLandscape()) return;
-
-            phoneTurning = false;
-            rememberPosition();
-            scheduleSeen();
-          }, 200);
-        });
-      });
-    }, 300);
-  }
-
-  window.addEventListener(
-    "orientationchange",
-    handlePhoneRotation
-  );
-
-  window.addEventListener("resize", handlePhoneRotation);
-
-  screen.orientation?.addEventListener(
-    "change",
-    handlePhoneRotation
-  );
+  if (typeof ResizeObserver !== "undefined") new ResizeObserver(fitFeed).observe(feed);
+  window.addEventListener("resize", fitFeed);
 
   /*
    * House navigation icon.
@@ -2646,7 +2513,7 @@
     event.stopImmediatePropagation();
 
     clearTimeout(seenTimer);
-    portraitPosition = null;
+
 
     document.getElementById("restart-button").click();
   }, true);
@@ -3081,7 +2948,7 @@
 
   function syncTrailer() {
     const blocked = view !== "feed" || feed.hidden || document.hidden ||
-      !$("#portrait-guard").hidden || !$("#filters").hidden || $("#details-dialog").open;
+      !$("#filters").hidden || $("#details-dialog").open;
     const candidate = blocked ? null : feed.children[Math.round(feed.scrollTop / Math.max(1, feed.clientHeight))];
     const next = candidate?.matches(".movie") ? candidate : null;
     if (next === currentCard) return;
@@ -3125,7 +2992,7 @@
   });
   feed.addEventListener("scroll", syncTrailer, {passive: true});
   new MutationObserver(syncTrailer).observe(feed, {childList: true, attributes: true, attributeFilter: ["hidden"]});
-  for (const el of [$("#details-dialog"), $("#filters"), $("#portrait-guard")]) {
+  for (const el of [$("#details-dialog"), $("#filters")]) {
     new MutationObserver(syncTrailer).observe(el, {attributes: true, attributeFilter: ["hidden","open"]});
   }
   function resetTrailer() {
@@ -3147,7 +3014,7 @@
   window.addEventListener("pagehide", resetTrailer);
   function resumeFeed() {
     if (document.hidden) return;
-    if (phoneTurning) handlePhoneRotation();
+
     syncTrailer();
   }
   window.addEventListener("pageshow", resumeFeed);
@@ -3364,10 +3231,13 @@
       content:"";display:inline-block;width:.92em;height:.92em;margin-left:.25em;vertical-align:-.05em;
       background:center/contain no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23ddd' stroke-width='2' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M3 13 13 3M5 3h8v8'/%3E%3C/svg%3E")
     }
-    #filters {width:min(440px,100%);background:#101011;padding:0 22px;
-      overscroll-behavior:contain;color:#fff;scroll-padding-block:82px 100px}
-    #filters .panel-header {position:sticky;top:0;z-index:2;align-items:center;
-      padding:calc(12px + env(safe-area-inset-top)) 0 12px;background:#101011f5;backdrop-filter:blur(16px)}
+    #filters {width:min(440px,100%);height:100dvh;background:#101011;color:#fff;display:grid;
+      grid-template-rows:auto minmax(0,1fr) auto;overflow:hidden;padding:0;
+      --panel-left:max(20px,env(safe-area-inset-left));--panel-right:max(20px,env(safe-area-inset-right))}
+    #filters .panel-header {align-items:center;padding:calc(10px + env(safe-area-inset-top)) var(--panel-right) 10px var(--panel-left);
+      border-bottom:1px solid #ffffff14}
+    #filter-options {min-height:0;overflow-y:auto;overscroll-behavior:contain;
+      padding:6px var(--panel-right) 16px var(--panel-left);scrollbar-width:thin}
     #reset-filters {color:#9fe0bf;font-size:15px;font-weight:600;min-height:44px;padding:0 6px}
     #filters-title {margin:10px 0 0;font:800 28px Manrope,sans-serif;letter-spacing:-1px}
     #filters .field-label {margin:20px 0 12px;padding-top:18px;border-top:1px solid #ffffff17;font-size:16px;font-weight:600}
@@ -3379,8 +3249,8 @@
     #filters input[type=range] {height:32px;accent-color:#a6e2bf}
     #filters .range-ends {font-size:11px;color:#aaa}
     #filters .filter-footnote {font-size:12px;color:#aaa;line-height:1.55;margin:20px 0 0}
-    .filter-actions {position:sticky;bottom:0;padding:16px 0 calc(16px + env(safe-area-inset-bottom));
-      background:#101011f5;backdrop-filter:blur(16px)}
+    .filter-actions {padding:12px var(--panel-right) calc(12px + env(safe-area-inset-bottom)) var(--panel-left);
+      border-top:1px solid #ffffff14}
     #apply-filters {margin:0;border-radius:25px;min-height:48px;font-size:15px;background:#a6e2bf;color:#091910}
     #filters.list-panel .live-credit {display:none}
     #filters .live-credit {margin:0 0 calc(18px + env(safe-area-inset-bottom))}
@@ -3427,6 +3297,83 @@
     @media(max-width:650px) {
       .trailer-countdown {left:16px;top:calc(105px + env(safe-area-inset-top,0px))}
       .header-button.trailer-sound {width:37px;height:37px;min-height:37px}
+    }
+    .wide-summary {display:none}
+    .wide-cast button {grid-template-columns:minmax(0,1fr)}
+    @media (orientation:landscape) and (max-height:550px) and (pointer:coarse) {
+      body {display:grid;grid-template-columns:54px minmax(0,1fr);grid-template-rows:minmax(0,1fr);
+        padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+      body .sidebar {position:static;height:auto;min-height:0;padding:0;justify-content:center;
+        border:0;border-right:1px solid #ffffff17;overflow-y:auto}
+      .sidebar .brand,.sidebar .tagline,.sidebar .sidebar-bottom,.navigation .nav-button .count,
+      .navigation .nav-button .nav-text,.header-button .button-text,body[data-view="feed"] #page-title {display:none}
+      .sidebar .navigation {display:flex;flex-direction:column;align-items:center;width:100%;height:auto;gap:2px;margin:auto}
+      .sidebar .navigation .nav-button {width:44px;min-width:0;height:clamp(36px,16dvh,48px);padding:0;
+        justify-content:center;align-items:center;border-radius:14px}
+      .navigation .nav-button.active {background:#ffffff10;color:#a6e2bf}
+      .navigation .nav-button svg {width:21px;height:21px}
+      body #main {position:relative;inset:auto;min-height:0;height:100%;--bar:48px;--media:56%}
+      #main > .header {height:var(--bar);padding:4px 8px!important;background:#090909;gap:4px}
+      body[data-view="feed"] #main .header {justify-content:flex-end}
+      .header h1 {font-size:20px}
+      .header-actions {gap:4px}
+      .header-actions .header-button,.header-actions .header-button.trailer-sound {
+        min-height:38px;width:38px;height:38px;padding:0}
+      body[data-view="feed"] #main .tabs {left:14px;top:0;height:var(--bar);gap:clamp(10px,2.4vw,25px);
+        z-index:5;max-width:calc(100% - 155px);overflow-x:auto;scrollbar-width:none}
+      .tabs button {font-size:12px;padding:12px 0}
+      #main #feed {top:var(--bar);height:auto;bottom:0}
+      .movie .poster,.movie .backdrop {inset:0;width:var(--media);height:100%;object-fit:contain}
+      .movie .backdrop {object-fit:cover;filter:blur(32px) brightness(.42)}
+      .movie::after {display:none}
+      .movie .feed-player {inset:0 auto 0 0;width:var(--media);background:#000;grid-template-columns:minmax(0,1fr)}
+      .movie .feed-player iframe {height:auto;aspect-ratio:16/9;max-height:100%;width:100%}
+      .movie .trailer-countdown {top:10px;left:10px;font-size:10px;padding:7px 11px 9px}
+      .movie .movie-info {inset:0 0 0 var(--media);display:flex;flex-direction:column;align-items:flex-start;
+        padding:clamp(10px,4dvh,22px) 14px 10px 18px;background:#101012;border-left:1px solid #ffffff12}
+      .movie-info .movie-genres {font-size:9px;color:#a6e2bf;letter-spacing:1.3px;white-space:nowrap;
+        max-width:100%;overflow:hidden;text-overflow:ellipsis;margin:0 0 5px;flex:none}
+      .movie-info .movie-subtitle {display:none}
+      .movie .movie-info h2 {font-size:clamp(18px,5.9dvh,28px);line-height:1.1;letter-spacing:-.7px;
+        margin:0 0 7px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;flex:none}
+      .movie-info .metadata {font-size:11px;gap:5px;flex:none}
+      .movie-info .runtime {margin-left:3px}
+      .wide-summary {display:flex;flex-direction:column;justify-content:center;gap:12px;
+        min-height:0;flex:1;width:100%;overflow:hidden;padding:7px 0}
+      .wide-summary p {font-size:clamp(12px,3.3dvh,15px);line-height:1.42;color:#c4c4ca;margin:0;
+        display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;overflow:hidden}
+      .wide-cast {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;flex:none}
+      .wide-cast button {padding:0;display:grid;justify-items:center;gap:5px;font-size:10px;color:#eee;min-width:0}
+      .wide-cast img {width:clamp(30px,10dvh,48px);aspect-ratio:1;border-radius:50%;object-fit:cover;object-position:50% 30%}
+      .wide-cast span {min-width:0;width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .movie-info .details-button {margin:0;min-height:38px;flex:none;font-size:12px;gap:4px;
+        padding:0 10px;border-radius:22px}
+      .movie .movie-actions {display:flex;right:12px;bottom:10px;gap:5px}
+      .movie-actions .action {padding:0;gap:0}
+      .movie-actions .action > span:last-child {display:none}
+      .movie-actions .action-circle {width:38px;height:38px}
+      .movie-actions .action-circle svg {width:19px;height:19px}
+      #details-dialog.film-page {padding-left:env(safe-area-inset-left);padding-right:env(safe-area-inset-right);max-height:100dvh}
+      #details-dialog > .back-pill,.pf-form button.pf-return.back-pill {left:calc(12px + env(safe-area-inset-left))}
+      .detail-trailer .detail-player {width:min(100%,150dvh)}
+      #filters .panel-header {padding-block:5px}
+      #filters .filter-actions {padding-top:7px;padding-bottom:max(7px,env(safe-area-inset-bottom))}
+      #filters #apply-filters {min-height:40px}
+      #main #search-wrapper,#main .collection-tools,body[data-view="explore"] #main .tabs {margin:0 14px 9px}
+      #main #grid {grid-template-columns:repeat(5,minmax(0,1fr));gap:14px;padding:0 14px 18px}
+    }
+    @media (orientation:landscape) and (pointer:coarse) and (max-height:340px) {
+      #main .movie-info {padding-top:8px}
+      .wide-cast img {display:none}
+      .wide-summary {gap:5px}
+      .wide-summary p {-webkit-line-clamp:2}
+    }
+    @media (orientation:landscape) and (pointer:coarse) and (max-height:550px) and (max-width:730px) {
+      body #main {--media:52%}
+      .movie-info .details-button svg {display:none}
+      .movie .movie-actions {gap:3px;right:6px}
+      .movie .movie-info {padding-left:10px}
+      .movie-actions .action-circle {width:34px;height:36px}
     }
     @media(prefers-reduced-motion:reduce) {
       .feed-player {transition:none}
