@@ -692,8 +692,6 @@
 
     return {
       "with_genres": genreIds.join("|") || undefined,
-      "vote_average.gte": appliedFilters.rating || undefined,
-      "vote_count.gte": appliedFilters.rating > 0 ? 20 : undefined,
       "with_runtime.lte":
         appliedFilters.runtime === 999 ? undefined : appliedFilters.runtime,
       "with_runtime.gte":
@@ -801,6 +799,8 @@
       view,
       mode,
       query,
+      minimum: !query && (view === "feed" || view === "explore") ? Number(appliedFilters.rating) : 0,
+      candidates: [],
       items: [],
       keys: new Set(),
       anchor: null,
@@ -829,7 +829,7 @@
       const source = state.sources[state.sourceIndex % state.sources.length];
       state.sourceIndex++;
 
-      const key = sourceKey(source);
+      const key = sourceKey(source) + (state.minimum ? "/imdb/" + state.minimum : "");
 
       // Search and sorted screens start at page one in a new session.
       const persistent = state.view === "feed" && state.mode === "picks";
@@ -938,11 +938,11 @@
 
   function endMarkup(state) {
     const message = state.busy
-      ? "Finding more films…"
+      ? (state.minimum ? "Checking IMDb ratings…" : "Finding more films…")
       : state.error
         ? state.error
         : state.more
-          ? "Keep discovering."
+          ? (state.minimum && !state.items.length ? "No matches in this batch. Try more films or lower the IMDb minimum." : "Keep discovering.")
           : state.view === "watched"
             ? state.items.length ? "Your watched movies are kept here." : "No watched movies found. Tap the eye on a film to mark it watched."
           : state.view === "watchlist"
@@ -1013,11 +1013,6 @@
       )
     ) return false;
 
-    if (
-      appliedFilters.rating > 0 &&
-      (!Number.isFinite(movie.rating) || movie.rating < appliedFilters.rating)
-    ) return false;
-
     const year = Number(movie.year);
     if (appliedFilters.yearFrom && year < appliedFilters.yearFrom) return false;
     if (appliedFilters.yearTo && year > appliedFilters.yearTo) return false;
@@ -1028,6 +1023,53 @@
     ) return false;
 
     return true;
+  }
+
+  function publishMovies(state) {
+    if (state === activeState && displayedState === state && view === "feed") {
+      const first = renderedCount;
+      const footer = feed.querySelector(".live-end");
+      footer?.insertAdjacentHTML("beforebegin", state.items.slice(first)
+        .map((movie, i) => movieCard(movie, first + i)).join(""));
+      renderedCount = state.items.length;
+      filteredMovies = state.items;
+      scheduleSeen();
+    } else {
+      paint(state);
+    }
+  }
+
+  async function checkCandidates(state) {
+    const start = state.items.length;
+    let ratingFailure = false;
+    // Keep unchecked films for the next scroll. Never display an unverified match.
+    for (let batch = 0; batch < 5 && state.candidates.length && state.items.length-start < 6; batch++) {
+      if (activeState !== state || states.get(state.key) !== state) return;
+      if (pauseRatingsUntil > Date.now()) break;
+      const group = state.candidates.slice(0,4);
+      const results = await Promise.all(group.map(async movie => {
+        try {
+          const film = movie.imdbId ? movie : await fullMovie(movie);
+          if (!film.imdbId) return false;
+          if (await loadRating(film) === false) ratingFailure = true;
+          const score = displayScore(film);
+          return score.ratingSource === "IMDb" && Number.isFinite(score.rating) &&
+            score.rating >= state.minimum;
+        } catch { ratingFailure = true; return false; }
+      }));
+      if (activeState !== state || states.get(state.key) !== state) return;
+      if (pauseRatingsUntil > Date.now()) break;
+      state.candidates.splice(0,group.length);
+      const matches = group.filter((movie,i) => results[i] &&
+        (state.view !== "feed" || !(isWatched(movie) || isSavedMovie(movie) || wasSeen(movie))));
+      if (matches.length) {
+        state.items.push(...matches);
+        publishMovies(state);
+      }
+    }
+    if (pauseRatingsUntil > Date.now() || (ratingFailure && start === state.items.length)) {
+      state.error = "IMDb ratings are unavailable. Try again later or set the minimum to Any.";
+    }
   }
 
   async function loadMore(state) {
@@ -1041,10 +1083,12 @@
       // Bound each loading operation so restrictive filters cannot
       // cause an endless burst of requests.
       const mix = state.mode === "picks" && !state.query;
+      const destination = state.minimum ? state.candidates : state.items;
       const collected = [];
       let added = 0;
 
-      for (let attempt = 0; attempt < 6 && (added < 12 || (mix && attempt < 3)); attempt++) {
+      const attempts = state.minimum && state.candidates.length ? 0 : 6;
+      for (let attempt = 0; attempt < attempts && (added < 12 || (mix && attempt < 3)); attempt++) {
         const next = nextSource(state);
 
         if (!next) {
@@ -1092,7 +1136,7 @@
 
         collected.push(...incoming);
         added += incoming.length;
-        if (!mix) state.items.push(...incoming);
+        if (!mix) destination.push(...incoming);
       }
 
       if (mix) {
@@ -1108,21 +1152,14 @@
         }
         while (eras.some(group => group.length)) {
           for (const era of [0, 1, 0, 2, 1]) {
-            if (eras[era].length) state.items.push(eras[era].shift());
+            if (eras[era].length) destination.push(eras[era].shift());
           }
         }
       }
-      if (state === activeState && displayedState === state && view === "feed") {
-        const first = renderedCount;
-        const footer = feed.querySelector(".live-end");
-        footer?.insertAdjacentHTML("beforebegin", state.items.slice(first)
-          .map((movie, i) => movieCard(movie, first + i)).join(""));
-        renderedCount = state.items.length;
-        filteredMovies = state.items;
-        scheduleSeen();
-      } else {
-        paint(state);
-      }
+      if (state.minimum) {
+        if (state.candidates.length) state.more = true;
+        await checkCandidates(state);
+      } else publishMovies(state);
     } catch (error) {
       state.error = error.message || "Could not load movies. Please retry.";
     } finally {
@@ -1168,9 +1205,9 @@
     });
 
     document.querySelector('label[for="rating-filter"] span').textContent =
-      "Minimum TMDB rating";
+      "Minimum IMDb rating";
 
-    $("#rating-filter").setAttribute("aria-label", "Minimum TMDB rating");
+    $("#rating-filter").setAttribute("aria-label", "Minimum IMDb rating");
 
     search.placeholder = "Search movie titles";
     syncFilters();
@@ -1309,7 +1346,7 @@
     // Deliberately preserve history and source page cursors.
   };
 
-  // Keep the discovery scores separate so filters and ordering stay stable.
+  // Keep the original discovery score for ranking.
   const scores = new Map(), ratingRequests = new Map();
   let pauseRatingsUntil = 0;
   function displayScore(movie) {
@@ -1340,6 +1377,7 @@
     }).catch(error=>{
       if (/daily limit/i.test(error.message)) pauseRatingsUntil=Date.now()+3600000;
       else if (/endpoint not found|key activation|OMDB_API_KEY/i.test(error.message)) pauseRatingsUntil=Date.now()+60000;
+      return false;
     }).finally(()=>ratingRequests.delete(key));
     ratingRequests.set(key,task);
     return task;
@@ -2131,7 +2169,7 @@
         <p>Discover movies from TMDB with a feed influenced by your watchlist.</p>
         <p>Fresh feeds exclude saved movies and films already viewed
           on this browser. Returning to a feed keeps your place.</p>
-        <p>IMDb ratings via <a href="https://www.omdbapi.com/" target="_blank" rel="noopener noreferrer">OMDb</a> (CC BY-NC 4.0) appear as films are opened or viewed. TMDB provides fallback ratings, filters and ranking. Older saved titles may show historical IMDb scores.</p>
+        <p>IMDb ratings via <a href="https://www.omdbapi.com/" target="_blank" rel="noopener noreferrer">OMDb</a> (CC BY-NC 4.0) appear as films are opened or viewed. The minimum rating filter uses IMDb. TMDB provides fallback scores and ranking. Older saved titles may show historical IMDb scores.</p>
         <p>Guest lists and viewing history stay on this device. Signed-in accounts sync your watchlist, watched films and favorite actors.</p>
         <p><a href="https://www.themoviedb.org" target="_blank"
           rel="noopener noreferrer">Movie data and images: TMDB</a></p>

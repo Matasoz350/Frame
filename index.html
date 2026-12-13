@@ -1518,7 +1518,7 @@
     </button>
 
     <div class="filter-footnote">
-      Unrated films appear when the rating slider is set to Any.
+      Choose Any to include films without an IMDb rating.
       Films with an unknown runtime appear when runtime is set to Any length.
       <br><br>
       Release-year filtering includes the selected starting and ending years.
@@ -2961,7 +2961,7 @@
       shuffleCatalog();
       render();
       closeFilters();
-      toast("Your fresh mix is ready");
+      toast(appliedFilters.rating ? "Checking IMDb ratings…" : "Your fresh mix is ready");
     };
 
     document.addEventListener("keydown", event => {
@@ -3366,7 +3366,7 @@
 })();
 </script>
 
-<script src="./frame-live.js?v=19"></script>
+<script src="./frame-live.js?v=20"></script>
 </body>
 </html>
 
