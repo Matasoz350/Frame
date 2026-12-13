@@ -1,0 +1,25 @@
+    // Frame v29. Paste immediately above the IMDb block in the movie API Worker.
+    const streaming = /^\/movie\/(\d{1,10})$/.exec(url.pathname);
+    const weekly = url.pathname === "/trending/movie/week";
+    if (weekly || (streaming && url.searchParams.get("append_to_response") === "watch/providers")) {
+      if (!env.TMDB_TOKEN) return reply({error:"Movie service unavailable"},503);
+      const path = weekly ? "/trending/movie/week" : "/movie/"+streaming[1]+"/watch/providers";
+      try {
+        const cacheKey = new Request(url.origin+"/frame-discovery"+path);
+        const cached = await caches.default.match(cacheKey);
+        if (cached) return cached;
+        const res = await fetch("https://api.themoviedb.org/3"+path,{
+          headers:{Authorization:"Bearer "+env.TMDB_TOKEN.trim().replace(/^Bearer\s+/i,"")},
+          signal:AbortSignal.timeout(8000),redirect:"manual"
+        });
+        if(!res.ok) return reply({error:"Movie data unavailable"},502);
+        const data = await res.json();
+        const body = weekly ? {results:(data.results||[]).filter(f=>!f.adult)} :
+          {"watch/providers":{results:{LT:data.results?.LT||null}}};
+        const response = reply(body,200,{"Cache-Control":"public, max-age=10800"});
+        ctx.waitUntil(caches.default.put(cacheKey,response.clone()).catch(()=>{}));
+        return response;
+      } catch {
+        return reply({error:"Could not load movie data"},502);
+      }
+    }

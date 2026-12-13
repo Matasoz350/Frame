@@ -88,15 +88,17 @@
   function collection(name) {
     const compact = m => {
       const {id,title,year,poster,originalTitle,releaseDate,rating,runtime,watchedAt,genres,tmdbId,imdbId,ratingSource} = m;
-      return {id,title,year,poster:poster===PLACEHOLDER?"":poster,originalTitle,releaseDate,rating,runtime,watchedAt,genres,tmdbId,imdbId,ratingSource};
+      return {id,title,year,poster:poster===PLACEHOLDER?"":poster,originalTitle,releaseDate,rating,runtime,watchedAt,genres,tmdbId,imdbId,ratingSource,cast:m.cast?.slice(0,6)};
     };
-    return {name,saved:[...savedMovies].map(id=>compact(bank.get(id)||{id})),
+    return {name,journal:structuredClone(journal),saved:[...savedMovies].map(id=>compact(bank.get(id)||{id})),
       watched:[...watchedRecords.values()].map(compact),
       actors:[...favoriteActors].map(id=>({id,card:actors.get(id)}))};
   }
   function installLists(data) {
+    journal=structuredClone(data.journal||{});
+    restoreTitles();
     const movie = m => {
-      if(!bank.has(m.id)) register({...m,poster:m.poster||PLACEHOLDER,genres:m.genres||[],cast:[],loaded:false,hasPoster:!!m.poster});
+      if(!bank.get(m.id)?.loaded) register({...m,poster:m.poster||PLACEHOLDER,genres:m.genres||[],cast:m.cast||[],loaded:false,hasPoster:!!m.poster});
       return bank.get(m.id);
     };
     savedMovies = new Set(data.saved.map(m=>movie(m).id));
@@ -217,9 +219,26 @@
     clearTimeout(syncTimer);
     syncTimer=setTimeout(syncAccount,200);
   }
+  function mergeJournal(base={},local={},remote={}) {
+    const out={...remote};
+    const different=(a,b)=>JSON.stringify(a)!==JSON.stringify(b);
+    for(const k of new Set([...Object.keys(base),...Object.keys(local)])) {
+      if(!different(local[k],base[k])) continue;
+      if(["notes","sets","titles","hidden"].includes(k)){
+        const rows=out[k]={...remote[k]};
+        for(const id of new Set([...Object.keys(base[k]||{}),...Object.keys(local[k]||{})])){
+          if(!different(local[k]?.[id],base[k]?.[id])) continue;
+          if(local[k]?.[id]) rows[id]=local[k][id];
+          else delete rows[id];
+        }
+      } else if(k in local) out[k]=local[k];
+      else delete out[k];
+    }
+    return out;
+  }
   // Apply local additions and removals to the latest revision, preserving other devices' changes.
   function mergeLists(base,local,remote) {
-    const out = {...remote};
+    const out = {...remote,journal:mergeJournal(base.journal,local.journal,remote.journal)};
     if(local.photo!==base.photo) out.photo=local.photo;
     for(const group of groups) {
       const rows = new Map(remote[group].map(m=>[m.id,m]));
@@ -438,6 +457,7 @@
     }
     rebuildWatchedAliases();
     const persisted = write("watched", [...watchedRecords.values()]);
+    if(removing) $("#watched-notice")?.remove();
     const keepCard = view === "feed" && activeState;
     for (const state of states.values()) {
       if (state.view !== "feed" || (keepCard && state === activeState)) continue;
@@ -466,13 +486,14 @@
       if (item) button.outerHTML = watchedButton(item,
         button.classList.contains("watched-details"));
     });
+    if(persisted && !removing) return watchedNotice(movie);
     toast(persisted
       ? removing ? "Removed from watched" : "Marked watched — hidden from your feed"
       : "Updated for this session only. Browser storage is unavailable.");
   }
 
   function wasSeen(movie) {
-    return identityKeys(movie).some(key => seen.has(key));
+    return !!journal.hidden?.[movie.id] || identityKeys(movie).some(key => seen.has(key));
   }
 
   function watchedKeys() {
@@ -628,20 +649,20 @@
       }
     }
 
+    learnGenres(weights);
     return weights;
   }
 
   function preferredGenreIds() {
     return [...preferenceWeights()]
-      .sort((a, b) => b[1] - a[1])
+      .filter(([,n])=>n>0).sort((a, b) => b[1] - a[1])
       .slice(0, 3)
       .map(([name]) => genreList.find(genre => genre.name === name)?.id)
       .filter(Boolean);
   }
 
-  function tasteScore(movie) {
-    const weights = preferenceWeights();
-    const total = [...weights.values()].reduce((sum, value) => sum + value, 0);
+  function tasteScore(movie,weights=preferenceWeights()) {
+    const total = [...weights.values()].reduce((sum, value) => sum + Math.abs(value), 0);
 
     const affinity = (movie.genres || []).reduce(
       (sum, genre) => sum + (weights.get(normalizedGenre(genre)) || 0),
@@ -651,12 +672,13 @@
     const quality = Number.isFinite(movie.rating) ? movie.rating / 10 : 0.4;
     const confidence = Math.min(1, Math.log10((movie.votes || 0) + 1) / 4);
 
-    return affinity * 5 + quality + confidence * 0.3;
+    return actorBoost(movie) + affinity * 5 + quality + confidence * 0.3;
   }
 
   function rankMix(items) {
     // Alternate between preference matches and broader discoveries.
-    const preferred = [...items].sort((a, b) => tasteScore(b) - tasteScore(a));
+    const weights=preferenceWeights();
+    const preferred = [...items].sort((a, b) => tasteScore(b,weights) - tasteScore(a,weights));
     const varied = [...items].sort(() => Math.random() - 0.5);
     const result = [];
     const used = new Set();
@@ -915,7 +937,7 @@
       hydrateVisible(movie.id).finally(() => fillSummary(card, movie));
       // Warm only the next poster after the swipe settles.
       const next = card.nextElementSibling;
-      if (next?.matches(".movie")) hydrateVisible(Number(next.dataset.id));
+      if (!prefs.saver && next?.matches(".movie")) hydrateVisible(Number(next.dataset.id));
     }, 300);
   }
 
@@ -1311,7 +1333,9 @@
     movies.forEach(movie => bank.set(movie.id, movie));
 
     await restoredLogin;
+    if(!account) restoreTitles();
     if(account) installLists(account.pending||account.base);
+    if(!prefs.saver) [...favoriteActors].reverse().slice(0,3).forEach(actorIds);
     watchedRecords.forEach(movie => register(movie));
 
     for (const movie of account ? [] : read("saved-records", [])) {
@@ -1319,7 +1343,7 @@
     }
 
     feed.innerHTML =
-      '<div class="empty"><h2>Connecting to a bigger world of cinema.</h2></div>';
+      '<div class="empty"><h2><span class="opening">frame<span>.</span></span></h2></div>';
 
     try {
       const data = await api("/genres");
@@ -1373,12 +1397,12 @@
       if (!visible()) return;
       await Promise.all(pending.slice(0,4).map(async movie => {
         try {
-          const needsRuntime = filters.runtime !== 999 && !movie.runtime;
+          const needsRuntime = (filters.runtime !== 999 || sortBy[key]==="duration") && !movie.runtime;
           const film = needsRuntime || !movie.imdbId ? await fullMovie(movie) : movie;
-          if (filters.rating && (filters.runtime === 999 || (film.runtime > 0 && film.runtime <= filters.runtime)))
+          if ((filters.rating || sortBy[key]==="imdb") && (filters.runtime === 999 || (film.runtime > 0 && film.runtime <= filters.runtime)))
             await loadRating(film);
         } catch { /* Leave unavailable values out of constrained results. */ }
-        checkedFilms.set(movie.id, {rating:!!filters.rating, until:Date.now()+60000});
+        checkedFilms.set(movie.id, {rating:!!filters.rating || sortBy[key]==="imdb", until:Date.now()+60000});
       }));
       if (!visible()) return;
       if (tools === libraryTools) render();
@@ -1404,12 +1428,12 @@
     ).map(movie => bank.get(movie.id) || movie);
     const pending = candidates.filter(movie => {
       const checked = checkedFilms.get(movie.id);
-      if (checked?.until > Date.now() && (!filters.rating || checked.rating)) return false;
+      if (checked?.until > Date.now() && (!(filters.rating || sortBy[key]==="imdb") || checked.rating)) return false;
       if (filters.yearFrom && !(Number(movie.year) >= filters.yearFrom)) return false;
       if (filters.yearTo && !(movie.year > 0 && movie.year <= filters.yearTo)) return false;
       if (filters.runtime !== 999 && movie.runtime > filters.runtime) return false;
-      if (filters.runtime !== 999 && !movie.runtime && movie.tmdbId && !movie.loaded) return true;
-      return filters.rating && (movie.tmdbId || movie.imdbId) && !displayScore(movie).rating &&
+      if ((filters.runtime !== 999 || sortBy[key]==="duration") && !movie.runtime && movie.tmdbId && !movie.loaded) return true;
+      return (filters.rating || sortBy[key]==="imdb") && (movie.tmdbId || movie.imdbId) && !displayScore(movie).rating &&
         !(scores.get(movie.id)?.expires > Date.now()) && pauseRatingsUntil <= Date.now();
     });
     checkLibrary(tools, key, pending, filters);
@@ -1433,7 +1457,7 @@
         tools.querySelector(".list-filters").focus({preventScroll:true});
       }
     });
-    return matches;
+    return orderLibrary(matches,key,tools,refresh);
   }
 
   // Replace the old renderer and its position-fix wrapper.
@@ -1472,11 +1496,21 @@
     $("#saved-count").textContent = savedMovies.size;
     $("#watched-count").textContent = watchedRecords.size;
     const isList = view === "watchlist" || view === "watched";
-    $(".tabs").hidden = isList;
+
     $("#filter-button").hidden = isList;
     $("#restart-button").hidden = isList;
     libraryTools.hidden = !isList;
 
+    const browsing=view==="explore" && !search.value.trim() && !appliedFilters.genres.length && !appliedFilters.rating &&
+      appliedFilters.runtime===999 && !appliedFilters.yearFrom && !appliedFilters.yearTo;
+    $(".tabs").hidden=isList||view==="explore";
+    grid.classList.toggle("shelves",browsing);
+    if(browsing) {
+      displayedState=activeState=null;
+      filteredMovies=[];
+      drawExplore();
+      return;
+    }
     const state = createState();
 
     if (isList) {
@@ -1492,7 +1526,7 @@
       // A saved movie disappears when returning to the feed.
       // Saving the visible card itself does not abruptly move the screen.
       state.items = state.items.filter(movie => !isWatched(movie) && !isSavedMovie(movie) &&
-        (!wasSeen(movie) || state.visited?.has(movie.id)));
+        !journal.hidden?.[movie.id] && (!wasSeen(movie) || state.visited?.has(movie.id)));
 
       if (!state.items.some(movie => movie.id === state.anchor)) {
         state.anchor = state.items[0]?.id ?? null;
@@ -1604,7 +1638,7 @@
         <strong>${escapeHTML(movie.title)}</strong>
         <small>
           <span class="tile-score" data-score-id="${Number(movie.id)}">IMDb ${scoreText(score)}</span> · ${escapeHTML(movie.year || "TBA")}
-          ${movie.runtime ? " · " + minutesLabel(movie.runtime) : ""}
+          ${movie.runtime ? " · " + minutesLabel(movie.runtime) : ""}${personalLabel(movie)}
         </small>
       </button>
     `;
@@ -1723,7 +1757,7 @@
     const {actor,profile,filmId} = btn.dataset;
     if (actor) {
       if (favoriteActors.has(actor)) favoriteActors.delete(actor);
-      else favoriteActors.add(actor);
+      else {favoriteActors.add(actor);if(!prefs.saver)actorIds(actor);}
       write("favorite-actors", [...favoriteActors]);
       storeActors();
       syncHearts();
@@ -1751,6 +1785,7 @@
     return account?.pending?.photo ?? account?.base.photo ?? "";
   }
   function drawCollection() {
+    if($("#profile-tabs")) profileExtras();
     const avatar=$("#pf-avatar");
     if(avatar && account) {
       const photo=currentPicture();
@@ -1779,15 +1814,15 @@
         render();
       }
     });
-    box.innerHTML = items.length ? '<div class="profile-films">'+items.reverse().map(m=>
-      '<button data-library="'+Number(m.id)+'"><img loading="lazy" alt="" src="'+escapeHTML(m.poster)+'"><b>'+escapeHTML(m.title)+'</b><small>'+escapeHTML(m.year)+'</small></button>').join("")+'</div>' :
+    box.innerHTML = items.length ? '<div class="profile-films">'+items.map(m=>
+      '<button data-library="'+Number(m.id)+'"><img loading="lazy" alt="" src="'+escapeHTML(m.poster)+'"><b>'+escapeHTML(m.title)+'</b><small>'+escapeHTML(m.year)+personalLabel(m)+'</small></button>').join("")+'</div>' :
       tools.message ? '<div class="pf-empty">'+tools.message+'</div>' :
       '<div class="pf-empty">'+(selectedList?eyeIcon:icon("heart"))+'<b>'+(selectedList?"No watched films yet":"Your watchlist is empty")+'</b><span>'+
       (selectedList?"Mark a film as watched to find it here.":"Tap the heart on a film to save it here.")+'</span></div>';
     box.querySelectorAll("[data-library]").forEach(b=>b.onclick=()=>{pushPage();openDetails(Number(b.dataset.library));});
   }
   function showProfile() {
-    const name=account?.base.name;
+    const name=account && (journal.display||account.base.name);
     const bg=[...filmExtras.values()].reverse().find(x=>x.backdrop)?.backdrop;
     const cover=bg?IMAGE+bg:bank.get(Number(currentCard?.dataset.id || displayedState?.anchor))?.poster;
     contentPane.innerHTML='<section class="people frame-profile">'+
@@ -1813,7 +1848,7 @@
     photo.src=src;
     return photo;
   }
-  async function thumbnail(file) {
+  async function thumbnail(file,banner=false) {
     if(!file) return "";
     if(file.size>12000000) throw Error("Choose a picture under 12 MB.");
     const url=URL.createObjectURL(file);
@@ -1821,6 +1856,13 @@
       const photo=photoElement(url);
       await photo.decode();
       const canvas=document.createElement("canvas");
+      if(banner){
+        canvas.width=840;canvas.height=320;
+        const scale=Math.max(840/photo.naturalWidth,320/photo.naturalHeight);
+        const w=photo.naturalWidth*scale,h=photo.naturalHeight*scale;
+        canvas.getContext("2d").drawImage(photo,(840-w)/2,(320-h)/2,w,h);
+        return canvas.toDataURL("image/jpeg",.76);
+      }
       canvas.width=canvas.height=224;
       const w=photo.naturalWidth,h=photo.naturalHeight,s=Math.min(w,h);
       canvas.getContext("2d").drawImage(photo,(w-s)/2,(h-s)/2,s,s,0,0,224,224);
@@ -1893,7 +1935,7 @@
         '<button type="button" id="pf-out">Sign out</button>':
         '<label>Username<input id="pf-input" name="username" required maxlength="28" autocapitalize="none" spellcheck="false" autocorrect="off" autocomplete="username" placeholder="Username"></label>'+
         '<label>Password<input id="pf-password" minlength="9" name="password" type="password" required maxlength="256" autocomplete="'+(create?"new-password":"current-password")+'" placeholder="'+(create?"At least 9 characters":"Password")+'"></label>'+
-        (create?'<p>Use 3–28 letters, numbers, dots, underscores or hyphens for your username. Save your password in a password manager. There’s no password reset.</p>'+
+        (create?'<p>Use 3–28 letters, numbers, dots, underscores or hyphens for your username. Save your password in a password manager. Set up a recovery file in Settings after signing in.</p>'+
           (migrate?'<p>Your current lists and picture will be copied. The old account stays separate.</p>':
           '<label class="pf-picker"><input id="pf-photo" type="file" accept="image/*"><span class="pf-preview">'+peopleNav.querySelector("svg").outerHTML+'</span><span>Profile picture<small>Optional</small></span></label>'+
           '<label><input id="pf-import" type="checkbox"> Copy guest lists into my account</label>'+
@@ -1919,6 +1961,7 @@
       };
       return;
     }
+    if(!create) recoveryButton(form);
     const picker=form.querySelector("#pf-photo");
     let picture="";
     if(picker) picker.onchange=async()=>{
@@ -2322,6 +2365,22 @@
     save.onclick = () => { saveMovie(movie.id); updateSave(); };
     loadRating(movie);
     showCast(movie, extras);
+    filmExtrasUI(movie);
+    const hero=$(".film-hero");
+    if(!prefs.saver && movie.poster?.startsWith("https://image.tmdb.org/")){
+      const sample=new Image();
+      sample.crossOrigin="anonymous";
+      sample.onload=()=>{
+        if(!hero.isConnected)return;
+        try{
+          const c=document.createElement("canvas").getContext("2d");
+          c.drawImage(sample,0,0,1,1);
+          const [r,g,b]=c.getImageData(0,0,1,1).data;
+          hero.style.setProperty("--art-tone","rgb("+[r,g,b].join(",")+")");
+        }catch{}
+      };
+      sample.src=movie.poster.replace(/\/w\d+\//,"/w92/");
+    }
     showDetailTrailer(movie, $(".detail-trailer"));
   }
 
@@ -2333,7 +2392,7 @@
     let movie = bank.get(id);
 
     $("#details-content").innerHTML =
-      '<div class="details-body">Loading movie details…</div>';
+      '<div class="details-body"><div class="shimmer" role="status" aria-label="Loading movie details"></div></div>';
 
     if (!$("#details-dialog").open) $("#details-dialog").showModal();
 
@@ -2379,7 +2438,7 @@
         <p>Fresh feeds exclude saved movies and films already viewed
           on this browser. Returning to a feed keeps your place.</p>
         <p>IMDb ratings via <a href="https://www.omdbapi.com/" target="_blank" rel="noopener noreferrer">OMDb</a> (CC BY-NC 4.0) appear as films are opened or viewed. The minimum rating filter uses IMDb. A dash means the IMDb score is pending or unavailable. TMDB supplies the discovery ranking. Older saved titles may show historical IMDb scores.</p>
-        <p>Guest lists and viewing history stay on this device. Signed-in accounts sync your watchlist, watched films and favorite actors.</p>
+        <p>Guest lists and viewing history stay on this device. Signed-in accounts also sync collections, private reviews and profile preferences. Recent titles, searches, playback preferences and viewing signals stay on this device. Clear recent activity under Profile → History.</p>
         <p><a href="https://www.themoviedb.org" target="_blank"
           rel="noopener noreferrer">Movie data and images: TMDB</a></p>
         <p>This product uses the TMDB API but is not endorsed or certified by TMDB.</p>
@@ -2522,6 +2581,683 @@
     if (e.key === "Tab") document.documentElement.classList.add("keyboard-nav");
   }, true);
   document.addEventListener("pointerdown", () => document.documentElement.classList.remove("keyboard-nav"), true);
+
+
+
+  // Private journal. Each film and collection has its own merge key.
+  let journal=read("journal",{});
+  const sortBy=read("sort",{});
+  const prefs=window.framePlayback={auto:true,seconds:5,saver:false,...read("playback",{})};
+  const ehtml=escapeHTML;
+  function brief({id,title,poster,year,genres,tmdbId,runtime,imdbId}) {
+    return {id,title,poster:poster===PLACEHOLDER?"":poster,year,genres,tmdbId,runtime,imdbId};
+  }
+  function restoreTitles(){
+    for(const m of Object.values(journal.titles||{})) if(!bank.has(m.id))
+      register({...m,poster:m.poster||PLACEHOLDER,genres:m.genres||[],cast:[],loaded:false});
+  }
+  function saveJournal(){
+    const keep=new Set([...(journal.four||[]),...Object.values(journal.sets||{}).flatMap(x=>x.ids),
+      ...Object.keys(journal.notes||{}).map(Number)]);
+    journal.titles=Object.fromEntries([...keep].filter(id=>bank.has(id)).map(id=>[id,brief(bank.get(id))]));
+    if(account) queueChanges(); else write("journal",journal);
+    if($("#profile-tabs")) drawCollection();
+    if(view==="watched" && !filmDialog.open) render();
+  }
+  function personalLabel(m){
+    const score=journal.notes?.[m.id]?.score;
+    return score ? " · You "+Number(score)+"/10" : "";
+  }
+  const sheet=document.createElement("dialog");
+  sheet.id="studio";
+  document.body.append(sheet);
+  function panel(title,html,back){
+    sheet.innerHTML=`<header><button class="back-pill">${icon("arrow")} Back</button><strong>${ehtml(title)}</strong></header><div class="studio-body">${html}</div>`;
+    sheet.setAttribute("aria-label",title);
+    sheet.querySelector("header button").onclick=back||(()=>sheet.close());
+    sheet.oncancel=back?ev=>{ev.preventDefault();back();}:null;
+    window.frameSheetOpen=true;
+    if(!sheet.open){resetTrailer();sheet.showModal();}
+    return sheet.lastElementChild;
+  }
+  sheet.addEventListener("close",()=>{
+    if(sheet.open) return;
+    sheet.replaceChildren();
+    window.frameSheetOpen=false;
+    syncTrailer();
+  });
+  function goFilm(id){
+    if(sheet.open) sheet.close();
+    if(filmDialog.open) pushPage();
+    openDetails(id);
+  }
+  function posters(items){
+    return items.map(m=>`<button class="mini" data-film="${Number(m.id)}"><img alt="" loading="lazy" src="${ehtml(smallArt(m.poster||PLACEHOLDER))}"><b>${ehtml(m.title)}</b><small>${ehtml(m.year)}${personalLabel(m)}</small></button>`).join("");
+  }
+  document.addEventListener("click",ev=>{
+    const button=ev.target.closest("[data-film]");
+    if(button) goFilm(+button.dataset.film);
+  });
+  let noticeTimer;
+  function watchedNotice(m){
+    clearTimeout(noticeTimer);
+    $("#watched-notice")?.remove();
+    const bar=document.createElement("div");
+    bar.id="watched-notice";
+    bar.setAttribute("role","status");
+    bar.innerHTML=`<span>Watched · ${ehtml(m.title)}</span><button>Rate</button><button>Undo</button>`;
+    (filmDialog.open?filmDialog:document.body).append(bar);
+    bar.children[1].onclick=()=>{bar.remove();review(m);};
+    bar.lastChild.onclick=()=>{bar.remove();if(isWatched(m)) toggleWatched(m.id);if($("#profile-tabs")) drawCollection();};
+    noticeTimer=setTimeout(()=>bar.remove(),8000);
+    if($("#profile-tabs")) drawCollection();
+  }
+  function review(m){
+    const note=journal.notes?.[m.id]||{};
+    const body=panel("Your review",`<h2>${ehtml(m.title)}</h2><p>Private rating · separate from IMDb</p>
+      <div class="numbers">${Array.from({length:10},(_,i)=>`<button aria-pressed="${note.score===i+1}">${i+1}</button>`).join("")}</div>
+      <label>Notes<textarea maxlength="1200" placeholder="What stayed with you?">${ehtml(note.text)}</textarea></label>
+      <button class="mint">Save review</button><button class="quiet">Clear review</button>`);
+    let score=note.score;
+    body.querySelectorAll(".numbers button").forEach(btn=>btn.onclick=()=>{
+      score=+btn.textContent===score?null:+btn.textContent;
+      body.querySelectorAll(".numbers button").forEach(b=>b.setAttribute("aria-pressed",+b.textContent===score));
+    });
+    function finish(clear){
+      const text=body.querySelector("textarea").value.trim();
+      journal.notes ||= {};
+      if(clear||(!text&&!score)) delete journal.notes[m.id];
+      else journal.notes[m.id]={score:score||null,text};
+      saveJournal();
+      sheet.close();
+      if($("#my-review")) $("#my-review").textContent=reviewLabel(m);
+    }
+    body.querySelector(".mint").onclick=()=>finish(false);
+    body.querySelector(".quiet").onclick=()=>finish(true);
+  }
+  function reviewLabel(m){return journal.notes?.[m.id]?"Edit review"+personalLabel(m):"Rate & review";}
+  function orderLibrary(matches,key,tools,refresh){
+    const sort=sortBy[key]||"added";
+    const choices={added:"Latest added",imdb:"IMDb rating",mine:"My rating",duration:"Shortest first",year:"Release year"};
+    const select=document.createElement("select");
+    select.setAttribute("aria-label","Sort films");
+    select.innerHTML=Object.entries(choices).map(([v,label])=>`<option value="${v}">${label}</option>`).join("");
+    select.value=sort;
+    select.onchange=()=>{sortBy[key]=select.value;write("sort",sortBy);checkedFilms.clear();refresh();};
+    tools.firstElementChild.after(select);
+    if(key==="watchlist"){
+      const pick=document.createElement("button");
+      pick.className="quick-pick";
+      pick.textContent="Pick for me";
+      pick.onclick=()=>pickFilm(matches);
+      select.after(pick);
+    }
+    if(key==="watchlist") matches.reverse();
+    const score=m=>sort==="mine"?journal.notes?.[m.id]?.score:sort==="year"?+m.year:
+      sort==="duration"?-(m.runtime||Infinity):sort==="imdb"?displayScore(m).rating:
+      key==="watched"?watchedRecords.get(m.id)?.watchedAt:0;
+    return matches.sort((a,b)=>(score(b)||0)-(score(a)||0));
+  }
+  function pickFilm(items){
+    const moods={"Any mood":[],"Feel good":["Comedy","Family","Animation"],"On edge":["Thriller","Horror","Mystery"],"Thoughtful":["Drama","Documentary","History"],"Adventure":["Action","Adventure","Fantasy"],"Romantic":["Romance"]};
+    const options=list=>list.map(x=>`<option>${ehtml(x)}</option>`).join("");
+    const body=panel("Pick for me",`<h2>What fits tonight?</h2><p>From your current watchlist results</p>
+      <label>Mood<select>${options(Object.keys(moods))}</select></label>
+      <label>Time<select><option value="0">Any length</option>${[90,105,120,150,180].map(n=>`<option value="${n}">Up to ${minutesLabel(n)}</option>`).join("")}</select></label>
+      <label>Genre<select>${options(["Any genre",...new Set(items.flatMap(m=>m.genres||[]).sort())])}</select></label>
+      <button class="mint">Pick a film</button><div class="reveal" role="status"></div>`);
+    const [mood,time,genre]=body.querySelectorAll("select");
+    const btn=body.querySelector("button"),result=body.lastChild;
+    let last;
+    btn.onclick=async()=>{
+      btn.disabled=true;
+      result.textContent="Choosing…";
+      const pool=items.filter(m=>(!genre.selectedIndex||m.genres.includes(genre.value))&&(!mood.selectedIndex||m.genres.some(g=>moods[mood.value].includes(g))));
+      const max=+time.value;
+      let chosen;
+      for(let i=pool.length-1;i>0;i--){
+        const j=Math.floor(Math.random()*(i+1));
+        [pool[i],pool[j]]=[pool[j],pool[i]];
+      }
+      for(const m of [...pool.filter(m=>m!==last),...pool.filter(m=>m===last)]){
+        if(!body.isConnected) return;
+        let film=m;
+        if(max&&!m.runtime) try{film=await fullMovie(m);}catch{continue;}
+        if(!max||film.runtime>0&&film.runtime<=max){chosen=film;break;}
+      }
+      result.innerHTML=chosen?posters([chosen]):"No match. Try a wider genre or time range.";
+      last=chosen;
+      btn.textContent="Pick again";
+      btn.disabled=false;
+      result.scrollIntoView({block:"nearest"});
+    };
+  }
+
+
+  function byId(ids){return (ids||[]).map(id=>bank.get(id)).filter(Boolean);}
+  function collections(movie){
+    const sets=journal.sets||{};
+    const body=panel(movie?"Add to collection":"Collections",`<form class="new-set"><input aria-label="Collection name" placeholder="New collection" required maxlength="45"><button>Create</button></form>
+      ${Object.entries(sets).map(([id,s])=>`<button class="set-row" data-set="${ehtml(id)}"><img alt="" src="${ehtml(bank.get(s.ids[0])?.poster||PLACEHOLDER)}"><b>${ehtml(s.name)}</b><span>${movie?(s.ids.includes(movie.id)?"Added":"Add"):s.ids.length+" films"}</span></button>`).join("")||"<p>Create your first collection, then add films from More details.</p>"}`);
+    body.querySelector("form").onsubmit=ev=>{
+      ev.preventDefault();
+      const name=body.querySelector("input").value.trim();
+      if(!name)return;
+      const id=crypto.randomUUID();
+      (journal.sets||={})[id]={name,ids:movie?[movie.id]:[]};
+      saveJournal();
+      if(movie)collections(movie);else editSet(id);
+    };
+    body.querySelectorAll("[data-set]").forEach(b=>b.onclick=()=>{
+      const id=b.dataset.set;
+      if(!movie) return editSet(id);
+      const s=sets[id];
+      if(s.ids.includes(movie.id)) s.ids=s.ids.filter(x=>x!==movie.id);
+      else s.ids.push(movie.id);
+      saveJournal();collections(movie);
+    });
+  }
+  function editSet(id){
+    const s=journal.sets[id];
+    const body=panel(s.name,`<div class="pills"><button>Add films</button><button>Rename</button><button>Delete</button></div>
+      <p>The first poster is your cover.</p>
+      ${byId(s.ids).map(m=>`<div class="set-row"><button data-film="${m.id}"><img alt="" src="${ehtml(m.poster)}">${ehtml(m.title)}</button><button data-cover="${m.id}">Cover</button><button data-remove="${m.id}">Remove</button></div>`).join("")}`,()=>collections());
+    const [add,rename,del]=body.querySelectorAll(".pills button");
+    add.onclick=()=>chooseTitles(s.ids,null,ids=>{s.ids=ids;saveJournal();editSet(id);},()=>editSet(id));
+    rename.onclick=()=>{const name=prompt("Collection name",s.name)?.trim();if(name){s.name=name.slice(0,45);saveJournal();editSet(id);}};
+    del.onclick=()=>{if(confirm("Delete this collection? Your films stay in your library.")){delete journal.sets[id];saveJournal();collections();}};
+    body.querySelectorAll("[data-cover],[data-remove]").forEach(b=>b.onclick=()=>{
+      const key=Number(b.dataset.cover||b.dataset.remove);
+      s.ids=s.ids.filter(x=>x!==key);
+      if(b.dataset.cover)s.ids.unshift(key);
+      saveJournal();editSet(id);
+    });
+  }
+  function chooseTitles(existing,limit,done,back){
+    let ids=[...existing];
+    const body=panel(limit?"Favorite four":"Add films",`<input placeholder="Search your library" aria-label="Search your library"><button class="mint"></button><div class="choose"></div>`,back);
+    const [q,save,box]=body.children;
+    const all=byId([...new Set([...ids,...savedMovies,...watchedRecords.keys(),...historyList().map(m=>m.id)])]);
+    const update=()=>save.textContent="Save · "+ids.length+(limit?" / "+limit:"");
+    function draw(){
+      box.innerHTML=all.filter(m=>m.title.toLowerCase().includes(q.value.toLowerCase())).map(m=>`<button aria-pressed="${ids.includes(m.id)}" data-choose="${m.id}">${ehtml(m.title)} · ${ehtml(m.year)}</button>`).join("")||"<p>Save or open films to add them here.</p>";
+    }
+    box.onclick=ev=>{
+      const b=ev.target.closest("[data-choose]");
+      if(!b)return;
+      const key=+b.dataset.choose;
+      if(ids.includes(key))ids=ids.filter(i=>i!==key);
+      else if(limit&&ids.length>=limit)return;
+      else ids.push(key);
+      b.setAttribute("aria-pressed",ids.includes(key));update();
+    };
+    q.oninput=draw;save.onclick=()=>done(ids);draw();update();
+  }
+  function profileExtras(){
+    let strip=$("#studio-nav");
+    if(!strip){
+      strip=document.createElement("section");strip.id="studio-nav";
+      $("#profile-tabs").before(strip);
+    }
+    const banner=journal.banner;
+    if(/^data:image\/jpeg;base64,[\w+/=]+$/.test(banner))$(".pf-cover").style.backgroundImage='url("'+banner+'")';
+    if(account) $("#pf-name").textContent=journal.display||account.base.name;
+    strip.innerHTML=`<div class="pills"><button>Stats</button><button>Collections</button><button>History</button><button>${icon("sliders")}Settings</button></div>
+      ${journal.four?.length?'<div class="four">'+posters(byId(journal.four))+'</div>':""}`;
+    strip.querySelectorAll(".pills button").forEach((btn,i)=>btn.onclick=[stats,()=>collections(),historyPanel,settings][i]);
+  }
+  function stats(){
+    const films=[...watchedRecords.values()];
+    const year=new Date().getFullYear();
+    const counts=new Map(),cast=new Map(),ratings=[],months=Array.from({length:12},()=>[]);
+    let minutes=0,known=0;
+    for(const entry of films){
+      const m=bank.get(entry.id)||entry;
+      const date=new Date(entry.watchedAt);
+      if(date.getFullYear()===year) months[date.getMonth()].push(m);
+      if(m.runtime){minutes+=+m.runtime;known++;}
+      for(const genre of m.genres||[])counts.set(genre,(counts.get(genre)||0)+1);
+      for(const actor of m.cast?.length?m.cast:entry.cast||[])cast.set(actor,(cast.get(actor)||0)+1);
+      const score=displayScore(m).rating;
+      if(score)ratings.push(score);
+    }
+    const top=map=>[...map].sort((a,b)=>b[1]-a[1]);
+    const actor=top(cast)[0];
+    const peak=Math.max(1,...months.map(a=>a.length));
+    const metrics=[["Watched",films.length],["In "+year,months.flat().length],["Watch time",minutes?minutesLabel(minutes):"—"],["Avg. IMDb",ratings.length?(ratings.reduce((a,b)=>a+b)/ratings.length).toFixed(1):"—"]];
+    const body=panel("Your cinema",`<div class="metrics">${metrics.map(([k,v])=>`<div><small>${k}</small><b>${v}</b></div>`).join("")}</div>
+      <p>Based on ${known} known runtimes, ${ratings.length} available IMDb scores and available cast credits.</p>
+      <h3>Monthly activity · ${year}</h3><div class="chart">${months.map((a,i)=>`<button aria-label="${new Date(year,i).toLocaleString("en",{month:"long"})}, ${a.length} films"><i style="height:${Math.max(3,80*a.length/peak)}px"></i>${"JFMAMJJASOND"[i]}</button>`).join("")}</div>
+      <div id="month"></div><h3>Top genres</h3>${top(counts).slice(0,4).map(([g,n])=>`<div class="genre-meter">${ehtml(g)} · ${n}<i style="width:${100*n/films.length}%"></i></div>`).join("")||"<p>Mark films watched to start your stats.</p>"}
+      <h3>Most watched actor</h3><p>${actor?ehtml(actor[0])+" · "+actor[1]:"No cast data yet"}</p><button class="quiet">Refresh missing film data</button>`);
+    const buttons=body.querySelectorAll(".chart button");
+    buttons.forEach((b,i)=>b.onclick=()=>{
+      buttons.forEach(x=>x.setAttribute("aria-pressed",x===b));
+      body.querySelector("#month").innerHTML=`<p>${b.getAttribute("aria-label")}</p><div class="rack">${posters(months[i])}</div>`;
+    });
+    buttons[new Date().getMonth()].click();
+    body.lastChild.onclick=async()=>{
+      const btn=body.lastChild;
+      btn.disabled=true;
+      for(const entry of films){
+        if(!body.isConnected) return;
+        btn.textContent="Checking · "+entry.title;
+        try{const m=await fullMovie(bank.get(entry.id)||entry);await loadRating(m);}catch{}
+      }
+      if(body.isConnected) stats();
+    };
+  }
+  function settings(){
+    const body=panel("Settings",`<h3>Profile</h3>
+      ${account?`<label>Display name<input maxlength="28" value="${ehtml(journal.display||account.base.name)}"></label><p>Sign in with ${ehtml(account.base.name)}.</p>`:""}
+      <label class="upload">Choose banner<input type="file" accept="image/*"></label><button class="quiet" id="clear-art">Use automatic banner</button>
+      <button class="quiet" id="pick-four">Choose four favorite films</button>
+      <h3>Playback on this device</h3>
+      <label class="switch">Autoplay trailers<input type="checkbox" ${prefs.auto?"checked":""}></label>
+      <label>Start trailer after<select>${[3,5,8,10,15].map(n=>`<option value="${n}" ${prefs.seconds===n?"selected":""}>${n} seconds</option>`).join("")}</select></label>
+      <label class="switch">Data saver<input type="checkbox" ${prefs.saver?"checked":""}></label><p>Stops automatic playback and uses smaller poster images where available. Hold a poster to play.</p>
+      <button class="mint">Save settings</button>
+      ${account?'<h3>Account</h3><button class="quiet" id="manage">Picture & sign out</button>'+(typeof account.code==="object"?'<button class="quiet" id="backup">Create recovery file</button>':""):""}<p role="status"></p>`);
+    let banner=journal.banner;
+    const msg=body.lastChild,save=body.querySelector(".mint");
+    body.querySelector("[type=file]").onchange=async ev=>{
+      save.disabled=true;
+      try{
+        banner=await thumbnail(ev.target.files[0],true);
+        msg.textContent="Banner ready. Save to apply.";
+      }catch{msg.textContent="Choose an image under 12 MB.";}
+      save.disabled=false;
+    };
+    body.querySelector("#clear-art").onclick=()=>{banner="";msg.textContent="Automatic banner selected.";};
+    const restoreSettings=()=>{
+      sheet.lastElementChild.replaceWith(body);
+      sheet.setAttribute("aria-label","Settings");
+      sheet.querySelector("header strong").textContent="Settings";
+      sheet.querySelector("header button").onclick=()=>sheet.close();
+      sheet.oncancel=null;
+    };
+    body.querySelector("#pick-four").onclick=()=>chooseTitles(journal.four||[],4,ids=>{
+      journal.four=ids;saveJournal();restoreSettings();
+    },restoreSettings);
+    if(account){
+      body.querySelector("#manage").onclick=()=>{sheet.close();accountPage(false);};
+      if(body.querySelector("#backup"))body.querySelector("#backup").onclick=()=>backupPanel();
+    }
+    save.onclick=()=>{
+      if(account)journal.display=body.querySelector("input").value.trim();
+      journal.banner=banner;
+      const [auto,saver]=body.querySelectorAll("[type=checkbox]");
+      Object.assign(prefs,{auto:auto.checked,saver:saver.checked,seconds:+body.querySelector("select").value});
+      write("playback",prefs);saveJournal();sheet.close();showProfile();
+    };
+  }
+
+
+  function downloadFile(blob,name){
+    const link=document.createElement("a");
+    link.href=URL.createObjectURL(blob);
+    link.download=name;link.click();setTimeout(()=>URL.revokeObjectURL(link.href),60000);
+  }
+  async function recoveryKey(phrase,salt){
+    const key=await crypto.subtle.importKey("raw",bytes.encode(phrase.normalize("NFC")),"PBKDF2",false,["deriveKey"]);
+    return crypto.subtle.deriveKey({name:"PBKDF2",iterations:600000,hash:"SHA-256",salt},key,{name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+  }
+  async function sealRecovery(code,phrase){
+    const salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12));
+    const key=await recoveryKey(phrase,salt);
+    const cipher=await crypto.subtle.encrypt({name:"AES-GCM",iv},key,bytes.encode(JSON.stringify(code)));
+    return new Blob([salt,iv,cipher],{type:"application/octet-stream"});
+  }
+  async function unlockRecovery(file,phrase){
+    if(!file||file.size>2048)throw Error();
+    const raw=new Uint8Array(await file.arrayBuffer());
+    const key=await recoveryKey(phrase,raw.slice(0,16));
+    const data=await crypto.subtle.decrypt({name:"AES-GCM",iv:raw.slice(16,28)},key,raw.slice(28));
+    const {id,secret,salt}=JSON.parse(new TextDecoder().decode(data));
+    if(![id,secret].every(x=>/^[a-f0-9]{64}$/.test(x))||!/^[a-f0-9]{32}$/.test(salt))throw Error();
+    return {id,secret,salt};
+  }
+  function backupPanel(restore=false){
+    const body=panel("Account recovery",`<p>Use a recovery file and a separate passphrase to sign in if you forget your password. This grants full account access. Store them separately and keep both private. It won’t change your original password.</p>
+      ${restore?'<label>Recovery file<input type="file"></label>':""}
+      <label>Recovery passphrase<input type="password" autocomplete="off" placeholder="12 or more characters"></label>
+      ${restore?"":'<label>Repeat passphrase<input type="password" autocomplete="off"></label>'}
+      <button class="mint">${restore?"Restore access":"Download encrypted file"}</button><p role="status"></p>`,restore?undefined:settings);
+    const btn=body.querySelector("button");
+    btn.onclick=async()=>{
+      const [first,again]=body.querySelectorAll("[type=password]");
+      const msg=body.lastChild;
+      btn.disabled=true;
+      try{
+        if(!restore){
+          if(first.value.length<12||first.value!==again.value)throw Error("Enter the same 12+ character passphrase twice.");
+          const blob=await sealRecovery(account.code,first.value);
+          if(!body.isConnected)return;
+          downloadFile(blob,"Frame-recovery.bin");
+          first.value=again.value="";
+          msg.textContent="Keep your recovery file somewhere safe.";
+        }else{
+          const code=await unlockRecovery(body.querySelector("[type=file]").files[0],first.value).catch(()=>{throw Error("Check your recovery file and passphrase.");});
+          const user=await exchange(code);
+          if(!body.isConnected||account||!user)return;
+          await enterAccount(user);
+          sheet.close();showProfile();
+        }
+      }catch(err){msg.textContent=err.message;}finally{btn.disabled=false;}
+    };
+  }
+  function recoveryButton(form){
+    const b=document.createElement("button");
+    b.type="button";b.textContent="Sign in with recovery file";
+    b.onclick=()=>backupPanel(true);form.append(b);
+  }
+
+  // Local recent activity is scoped to the current account and can be cleared.
+  function activityKey(){
+    return "recent-"+(account?.code?.id|| (account?"legacy-"+account.base.name:"guest"));
+  }
+  let activityOwner,activity;
+  function recent(){
+    if(activityOwner!==activityKey()){
+      activityOwner=activityKey();
+      activity=read(activityOwner,{films:[],queries:[],signals:{}});
+    }
+    return activity;
+  }
+  function historyList(){
+    return recent().films.map(m=>bank.get(m.id)||register({...m,loaded:false,cast:[]}));
+  }
+  function rememberFilm(m){
+    const a=recent();
+    a.films=[brief(m),...a.films.filter(x=>x.id!==m.id)].slice(0,40);
+    write(activityOwner,a);
+  }
+  function historyPanel(){
+    const body=panel("History",`<p>Recently viewed on this device</p><button class="quiet">Clear recent films, searches & viewing preferences</button>
+      <div class="history-grid">${posters(historyList())||"<p>No recent films.</p>"}</div>
+      <h3>Not interested</h3>${Object.entries(journal.hidden||{}).map(([id,m])=>`<button class="quiet" data-restore="${+id}">Restore · ${ehtml(m.title)}</button>`).join("")||"<p>No hidden films.</p>"}`);
+    body.querySelector(".quiet").onclick=()=>{
+      activity={films:[],queries:[],signals:{}};write(activityKey(),activity);historyPanel();
+    };
+    body.querySelectorAll("[data-restore]").forEach(b=>b.onclick=()=>{
+      delete journal.hidden[b.dataset.restore];saveJournal();historyPanel();
+    });
+  }
+  let queryTimer;
+  search.addEventListener("input",()=>{
+    clearTimeout(queryTimer);
+    const q=search.value.trim().slice(0,100);
+    if(view!=="explore"||q.length<2)return;
+    const owner=activityKey();
+    queryTimer=setTimeout(()=>{
+      if(owner!==activityKey()||view!=="explore"||search.value.trim()!==q)return;
+      const a=recent();a.queries=[q,...a.queries.filter(x=>x!==q)].slice(0,8);write(owner,a);
+    },1000);
+  });
+  function learnGenres(weights){
+    const add=(m,n)=>{for(const g of m?.genres||[]){
+      const k=normalizedGenre(g);weights.set(k,(weights.get(k)||0)+n);
+    }};
+    for(const m of watchedRecords.values())add(m,.35);
+    for(const [id,n] of Object.entries(journal.notes||{}))if(n.score)add(bank.get(+id),(n.score-5.5)*.5);
+    for(const m of Object.values(journal.hidden||{}))add(m,-1);
+    for(const m of Object.values(recent().signals))add(m,m.weight);
+  }
+  const actorFilms=new Map();
+  function actorBoost(m){
+    for(const key of favoriteActors){
+      if(actorFilms.get(key)?.has(m.tmdbId)||m.cast?.includes(actors.get(key)?.name))return 1.6;
+    }
+    return 0;
+  }
+  async function actorIds(key){
+    if(!actorFilms.has(key)){
+      const ids=new Set(localFilms(key).map(f=>+f.id));
+      actorFilms.set(key,ids);
+      try{for(const c of await creditsFor(key))ids.add(+c.id);}catch{}
+    }
+    return [...actorFilms.get(key)];
+  }
+  function signal(m,weight){
+    const a=recent();
+    delete a.signals[m.id];
+    a.signals[m.id]={genres:m.genres,weight};
+    const keys=Object.keys(a.signals);
+    if(keys.length>100)delete a.signals[keys[0]];
+    write(activityOwner,a);
+  }
+  let visit;
+  setInterval(()=>{
+    if(document.hidden||view!=="feed"||filmDialog.open||sheet.open||!$("#filters").hidden){visit=null;return;}
+    const m=bank.get(Number(currentCard?.dataset.id));
+    if(!m)return;
+    if(visit?.m!==m){
+      if(visit && performance.now()-visit.start<1700&&!visit.played)signal(visit.m,-.12);
+      visit={m,start:performance.now(),played:0};
+    }
+    if(!visit.recorded&&performance.now()-visit.start>=1800){rememberFilm(m);visit.recorded=true;}
+    let playing=false;
+    try{playing=playback?.host===currentCard && playback.player?.getPlayerState?.()===1;}catch{}
+    if(playing){
+      visit.played+=.5;
+      if([10,30,60].includes(visit.played))signal(m,visit.played/60);
+    }
+  },500);
+  let titleHold;
+  function cancelTitle(){clearTimeout(titleHold?.timer);titleHold=null;}
+  feed.addEventListener("pointerdown",ev=>{
+    cancelTitle();
+    const title=ev.target.closest(".movie-info h2");
+    if(!title||!ev.isPrimary)return;
+    const card=title.closest(".movie"),m=bank.get(+card.dataset.id);
+    titleHold={x:ev.clientX,y:ev.clientY,timer:setTimeout(()=>{
+      if(card===currentCard) dismissPanel(m);
+    },550)};
+  });
+  feed.addEventListener("pointermove",ev=>{if(titleHold&&Math.hypot(titleHold.x-ev.clientX,titleHold.y-ev.clientY)>9)cancelTitle();});
+  for(const name of ["pointercancel","pointerup","scroll"])feed.addEventListener(name,cancelTitle);
+  function dismissPanel(m){
+    const body=panel("Your mix",`<h2>${ehtml(m.title)}</h2><p>Hide this film from Home and recommend fewer similar titles. Restore it in Profile → History.</p><button class="mint">Not interested</button>`);
+    body.querySelector("button").onclick=()=>{
+      (journal.hidden||={})[m.id]={title:m.title,genres:m.genres};
+      saveJournal();sheet.close();
+      if(filmDialog.open)filmDialog.close();
+      if(view==="feed")render();
+    };
+  }
+
+
+  const rackCache=new Map();
+  function requestRack(path,params={}){
+    const key=path+JSON.stringify(params);
+    if(rackCache.get(key)?.until>Date.now())return rackCache.get(key).task;
+    const task=api(path,params).then(data=>{
+      if(!data.results?.length)throw Error();
+      return data.results.filter(x=>x.poster_path&&!x.adult).map(x=>register(normalizeMovie(x)));
+    }).catch(err=>{rackCache.delete(key);throw err;});
+    if(rackCache.size>40)rackCache.delete(rackCache.keys().next().value);
+    rackCache.set(key,{task,until:Date.now()+900000});return task;
+  }
+  function discover(params){
+    return requestRack("/discover",{sort_by:"popularity.desc","primary_release_date.lte":localDateISO(),page:1,...params});
+  }
+  function shelfIcon(i){
+    const paths=["M3 17l7-7 4 4 7-9m-7 0h7v7","M12 3l3 6 6 1-4.5 4.5 1 6-5.5-3-5.5 3 1-6L3 10l6-1z","M4 5h16v15H4zM8 3v4m8-4v4M4 10h16","M6 4l13 8-13 8z","M5 3h14v18l-7-5-7 5z","M4 21a8 7 0 0 1 16 0M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0","M3 9l5-6h8l5 6-9 12zM3 9h18M8 9l4 12 4-12"];
+    return `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="${paths[i]}"/></svg>`;
+  }
+  async function favoriteShelf(){
+    const keys=[...favoriteActors].reverse().slice(0,4);
+    const lists=await Promise.all(keys.map(actorIds));
+    const ids=[...new Set(Array.from({length:15},(_,i)=>lists.map(a=>a[i])).flat().filter(Boolean))];
+    const films=ids.map(id=>bank.get(-id)).filter(Boolean);
+    if(!prefs.saver){
+      for(const id of ids.filter(id=>!bank.has(-id)).slice(0,6)){
+        if(view!=="explore"||search.value)break;
+        try{films.push(await fullMovie({tmdbId:id}));}catch{}
+      }
+    }
+    return films;
+  }
+  function drawExplore(){
+    const queries=recent().queries;
+    grid.innerHTML=queries.length?`<div class="pills recent-search"><button>Clear searches</button>${queries.map(q=>`<button>${ehtml(q)}</button>`).join("")}</div>`:"";
+    grid.scrollTop=0;watchTiles();
+    grid.querySelectorAll(".recent-search button").forEach((b,i)=>b.onclick=()=>{
+      if(!i){recent().queries=[];write(activityKey(),recent());drawExplore();return;}
+      search.value=b.textContent;render();
+    });
+    const tomorrow=new Date(localDateISO()+"T12:00Z");
+    tomorrow.setUTCDate(tomorrow.getUTCDate()+1);
+    const newToMe=m=>!isSavedMovie(m)&&!isWatched(m)&&!journal.hidden?.[m.id];
+    const liked=byId([...savedMovies]).flatMap(m=>m.genres||[]);
+    const genre=genreList.filter(g=>liked.includes(g.name)).sort((a,b)=>liked.filter(x=>x===b.name).length-liked.filter(x=>x===a.name).length)[0];
+    const rows=[
+      ["Trending this week",async heading=>{
+        try{return await requestRack("/trending/movie/week");}
+        catch{heading.textContent="Popular now";return discover({});}
+      }],
+      ["Highest rated",()=>discover({"vote_count.gte":500,sort_by:"vote_average.desc"})],
+      ["Recently released",()=>discover({"vote_count.gte":20,sort_by:"primary_release_date.desc"})],
+      ["Coming soon",()=>discover({"primary_release_date.lte":null,"primary_release_date.gte":tomorrow.toISOString().slice(0,10),sort_by:"primary_release_date.asc"})],
+      ["Based on your watchlist",async()=>genre?(await discover({with_genres:genre.id})).filter(newToMe).sort((a,b)=>tasteScore(b)-tasteScore(a)):[],
+        "Save a film to build your recommendations."],
+      ["Favorite actors",favoriteShelf,"Like an actor to see their films here."],
+      ["Hidden gems",async()=>{
+        const films=await discover({sort_by:"vote_average.desc","vote_count.gte":80,page:3});
+        return films.filter(m=>m.votes<3000&&newToMe(m));
+      }]
+    ];
+    rows.forEach(([title,load,hint],i)=>{
+      const section=document.createElement("section");
+      section.innerHTML=`<h2>${shelfIcon(i)}<span>${title}</span></h2><div class="rack"></div>`;
+      grid.append(section);
+      const rack=section.lastChild;
+      async function fill(){
+        rack.innerHTML='<i class="shimmer"></i>'.repeat(6);
+        try{
+          const list=await load(section.querySelector("span"));
+          if(!section.isConnected)return;
+          if(list.length)rack.innerHTML=posters(list);
+          else rack.textContent=((i===4&&!genre)||(i===5&&!favoriteActors.size))?hint:"No films available yet.";
+        }catch{
+          rack.innerHTML='<button class="retry-rack">Couldn’t load films · Retry</button>';
+          rack.firstChild.onclick=fill;
+        }
+      }
+      if(typeof IntersectionObserver==="undefined")fill();
+      else{
+        const io=new IntersectionObserver(entries=>{
+          if(!section.isConnected)return io.disconnect();
+          if(entries.some(x=>x.isIntersecting)){io.disconnect();fill();}
+        },{root:grid,rootMargin:"180px"});
+        io.observe(section);
+      }
+    });
+  }
+  function filmExtrasUI(m){
+    rememberFilm(m);
+    const tools=document.createElement("div");
+    tools.className="pills film-tools";
+    tools.innerHTML=`<button id="my-review">${reviewLabel(m)}</button><button>+ Collection</button><button>Not interested</button>`;
+    $(".film-actions").after(tools);
+    tools.firstChild.onclick=()=>review(m);
+    tools.children[1].onclick=()=>collections(m);
+    tools.lastChild.onclick=()=>dismissPanel(m);
+    const section=document.createElement("section");
+    section.className="more-films";
+    $("#film-cast").after(section);
+    const url=m.tmdbId?"https://www.themoviedb.org/movie/"+Number(m.tmdbId)+"/watch?locale=LT":"https://www.justwatch.com/lt";
+    section.innerHTML=`<h3>Where to watch · Lithuania</h3><div class="providers"></div>
+      <a target="_blank" rel="noopener noreferrer" href="${url}">Check availability</a><small>Streaming data by JustWatch via TMDB</small>
+      <h3>Similar films</h3><div class="rack"></div>`;
+    const genre=genreList.find(g=>m.genres.includes(g.name));
+    const local=()=>[...bank.values()].filter(x=>x.id!==m.id&&x.poster&&x.genres?.some(g=>m.genres.includes(g))).sort((a,b)=>overlap(b)-overlap(a)).slice(0,12);
+    const overlap=x=>x.genres.filter(g=>m.genres.includes(g)).length;
+    const rack=section.lastChild;
+    rack.innerHTML=posters(local());
+    if(genre)discover({with_genres:genre.id}).then(items=>{
+      const list=items.filter(x=>x.id!==m.id).sort((a,b)=>overlap(b)-overlap(a));
+      if(list.length)rack.innerHTML=posters(list);
+    }).catch(()=>{});
+    if(m.tmdbId)api("/movie/"+m.tmdbId,{append_to_response:"watch/providers"}).then(data=>{
+      const lt=data["watch/providers"]?.results?.LT;
+      if(!lt)return;
+      section.querySelector(".providers").innerHTML=Object.entries({flatrate:"Stream",free:"Free",ads:"With ads",rent:"Rent",buy:"Buy"}).map(([k,label])=>
+        lt[k]?.length?`<p><b>${label}</b> · ${ehtml(lt[k].map(p=>p.provider_name).join(", "))}</p>`:"").join("");
+    }).catch(()=>{});
+  }
+
+  const normalPoster=posterAttributes;
+  posterAttributes=m=>normalPoster(prefs.saver&&m.poster?{...m,poster:smallArt(m.poster)}:m);
+  function smallArt(url){
+    return prefs.saver?url.replace("image.tmdb.org/t/p/w780/","image.tmdb.org/t/p/w342/"):url;
+  }
+  const shareLink=shareMovie;
+  shareMovie=async id=>{
+    const m=bank.get(id);
+    if(!m)return;
+    const body=panel("Share film",`<div class="card-preview shimmer"></div><button class="mint">Share link</button><button class="quiet" disabled>Creating card…</button>`);
+    const [preview,link,card]=body.children;
+    link.onclick=()=>{sheet.close();shareLink(id);};
+    const canvas=document.createElement("canvas");
+    canvas.width=720;canvas.height=1080;
+    const c=canvas.getContext("2d");
+    c.fillStyle="#101816";c.fillRect(0,0,720,1080);
+    const pic=new Image();pic.crossOrigin="anonymous";pic.src=m.poster;
+    try{await pic.decode();c.drawImage(pic,0,0,720,1080);}catch{}
+    const shade=c.createLinearGradient(0,0,0,1080);
+    shade.addColorStop(0,"#000a");shade.addColorStop(.32,"#0000");shade.addColorStop(.68,"#0007");shade.addColorStop(1,"#040807");
+    c.fillStyle=shade;c.fillRect(0,0,720,1080);
+    c.fillStyle="#acf0cd";c.font="bold 48px sans-serif";c.fillText("frame.",40,76);
+    c.fillStyle="white";c.font="bold 52px sans-serif";
+    const lines=[""];
+    for(const word of m.title.split(" ")){
+      if(lines.at(-1)&&c.measureText(lines.at(-1)+" "+word).width>630)lines.push("");
+      lines[lines.length-1]=(lines.at(-1)+" "+word).trim();
+    }
+    lines.forEach((line,i)=>c.fillText(line,40,952-(lines.length-1-i)*60,640));
+    c.font="28px sans-serif";c.fillText([m.year,...m.genres.slice(0,3)].filter(Boolean).join("   ·   "),40,1015,640);
+    if(!body.isConnected)return;
+    preview.classList.remove("shimmer");preview.append(canvas);
+    canvas.toBlob(blob=>{
+      if(!blob)return;
+      card.disabled=false;
+      const file=new File([blob],"frame.jpg",{type:"image/jpeg"});
+      const can=navigator.canShare?.({files:[file]});
+      card.textContent=can?"Share card":"Download card";
+      card.onclick=async()=>{
+        if(can)try{await navigator.share({files:[file],title:m.title});return;}catch(err){if(err.name==="AbortError")return;}
+        downloadFile(blob,file.name);
+      };
+    },"image/jpeg",.92);
+  };
+  let edge;
+  document.addEventListener("touchstart",ev=>{
+    const t=ev.touches[0];
+    edge=ev.touches.length===1&&t.clientX<28&&!ev.target.closest("input,textarea,select,.rack,.cast-strip")?t:null;
+  },{passive:true});
+  document.addEventListener("touchcancel",()=>edge=null);
+  document.addEventListener("touchend",ev=>{
+    const t=ev.changedTouches[0],start=edge;edge=null;
+    if(!start||t.clientX-start.clientX<75||Math.abs(t.clientY-start.clientY)>45)return;
+    if(sheet.open)sheet.querySelector("header button").click();
+    else if(!$("#filters").hidden)closeFilters();
+    else if(filmDialog.open){
+      const back=$(".pf-return")||(!previous.hidden&&previous);
+      if(back)back.click();else filmDialog.close();
+    }
+  },{passive:true});
+  document.addEventListener("click",ev=>{
+    const btn=ev.target.closest("[data-watched],[data-save],#details-save,[data-actor]");
+    if(!btn||matchMedia("(prefers-reduced-motion: reduce)").matches)return;
+    const r=(btn.querySelector("svg")||btn).getBoundingClientRect();
+    const flash=document.createElement("span");
+    flash.className="pulse-icon";flash.innerHTML=btn.hasAttribute("data-watched")?eyeIcon:icon("heart");
+    flash.style.left=r.left+r.width/2+"px";flash.style.top=r.top+r.height/2+"px";
+    (filmDialog.open?filmDialog:document.body).append(flash);
+    setTimeout(()=>flash.remove(),480);
+  },true);
+
 
   // Drag one card, but remember the settled landscape layout for the whole feed.
   const widePhone = matchMedia("(orientation:landscape) and (max-height:550px) and (pointer:coarse)");
@@ -3003,7 +3739,11 @@
   function scheduleTrailer(card) {
     const movie = bank.get(Number(card.dataset.id));
     if (!movie) return;
-    const pending = countdown = {deadline: performance.now() + AUTO_MS};
+    const prefs=window.framePlayback;
+    if(prefs && (!prefs.auto || prefs.saver)) return;
+    const delay=prefs?.seconds ? prefs.seconds*1000 : AUTO_MS;
+    const duration=Math.min(3000,delay);
+    const pending = countdown = {deadline: performance.now() + delay};
     const valid = () => countdown === pending && card === currentCard && card.isConnected;
     // Skip fast swipes and only promise playback once a trailer is listed.
     pending.timer = setTimeout(async () => {
@@ -3015,10 +3755,10 @@
         pending.keys = keys;
         const preferVimeo=keys[0].startsWith("vimeo:");
         (preferVimeo ? loadVimeo() : youtube()).catch(() => {}); // Warm up the API before the countdown.
-        pending.timer = setTimeout(showCountdown, Math.max(0, pending.deadline - performance.now() - 3000));
+        pending.timer = setTimeout(showCountdown, Math.max(0, pending.deadline - performance.now() - duration));
         function showCountdown() {
           if (!valid()) return;
-          pending.deadline = performance.now() + 3000;
+          pending.deadline = performance.now() + duration;
           // On iOS warm the API, but avoid embedding a full-screen invisible
           // player while the standalone app settles its viewport.
           if (!ios && !preferVimeo) playTrailer(movie, card, false, false, keys);
@@ -3031,7 +3771,7 @@
           card.append(badge);
           const label = badge.querySelector("span");
           const line = badge.querySelector("i");
-          line.style.animationDuration = "3000ms";
+          line.style.animationDuration = duration+"ms";
           function tick() {
             if (!valid()) return;
             const left = pending.deadline - performance.now();
@@ -3056,7 +3796,7 @@
   }
 
   function syncTrailer() {
-    const blocked = view !== "feed" || feed.hidden || document.hidden ||
+    const blocked = window.frameSheetOpen || view !== "feed" || feed.hidden || document.hidden ||
       !$("#filters").hidden || $("#details-dialog").open;
     const candidate = blocked ? null : feed.children[Math.round(feed.scrollTop / Math.max(1, feed.clientHeight))];
     const next = candidate?.matches(".movie") ? candidate : null;
@@ -3070,7 +3810,7 @@
     cancelHold();
     ignoreRelease = false;
     const card = e.target.closest(".movie");
-    if ((playback && !playback.preparing) || !card || card !== currentCard || e.target.closest("button,a") ||
+    if (e.target.closest(".movie-info h2") || (playback && !playback.preparing) || !card || card !== currentCard || e.target.closest("button,a") ||
         !e.isPrimary || e.button !== 0) return;
     const bounds = card.getBoundingClientRect();
     const ring = document.createElement("span");
@@ -3516,6 +4256,111 @@
     }
   `;
 
+  style.textContent += `
+    #studio {--mint:#a6e2bf;width:min(510px,96vw);padding:0;overflow:hidden;background:#101112;border-color:#ffffff20;
+      max-height:min(86dvh,830px);margin:auto;color:#fafafa;font-size:15px}
+    #studio[open]{display:flex;flex-direction:column}
+    #studio header {display:flex;align-items:center;gap:18px;flex:none;padding:14px 18px;border-bottom:1px solid #ffffff15}
+    #studio header strong {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .studio-body {overflow:auto;overscroll-behavior:contain;padding:20px;min-height:0}
+    .studio-body :is(h2,h3),.more-films h3 {margin:0 0 14px;letter-spacing:-.03em}
+    .studio-body h3:not(:first-child),.more-films h3 {margin-top:24px}
+    .studio-body p,.more-films small,.providers p {line-height:1.55;color:#b5b6b9;font-size:14px;overflow-wrap:anywhere}
+    .studio-body label {display:block;margin:16px 0;font-weight:600}
+    .studio-body :is(input:not([type=checkbox]),textarea,select),.collection-tools select {
+      font:inherit;display:block;width:100%;margin-top:8px;padding:12px;border:1px solid #ffffff25;border-radius:12px;background:#1a1b1d;color:white}
+    .studio-body textarea {resize:vertical;min-height:100px}
+    .studio-body label.switch,.set-row,.set-row>button:first-child,.new-set {display:flex;gap:12px;align-items:center}
+    .switch {justify-content:space-between}
+    .switch input {width:23px;height:23px;accent-color:var(--mint)}
+    .studio-body :is(.mint,.quiet),.choose button,.new-set button,.retry-rack{
+      width:100%;padding:13px 15px;border-radius:14px;margin:6px 0;background:#ffffff0d;font-weight:600;color:white}
+    .studio-body .mint,.new-set button,.choose button[aria-pressed=true],.numbers button[aria-pressed=true]{background:var(--mint);color:#082116}
+    .new-set button {width:auto}
+    .set-row {width:100%;padding:12px 0;text-align:left;border-bottom:1px solid #ffffff14;font-size:14px}
+    .set-row img {width:42px;height:63px;object-fit:cover;border-radius:6px;flex:none}
+    .set-row :is(b,button:first-child){flex:1;overflow-wrap:anywhere;min-width:0;text-align:left}
+    .set-row span,.set-row button:not(:first-child){color:var(--mint)}
+    .numbers,.metrics,.history-grid,.four,.chart {display:grid;grid-template-columns:repeat(5,1fr);gap:8px}
+    .numbers button {background:#ffffff0f;border-radius:12px;min-height:44px}
+    .metrics {grid-template-columns:repeat(2,minmax(0,1fr))}
+    .metrics div {background:linear-gradient(140deg,#1d2925,#191a1c);border-radius:16px;padding:15px}
+    .metrics b {display:block;margin-top:8px;font-size:clamp(18px,4vw,25px);letter-spacing:-.04em}
+    .metrics small,.genre-meter {font-size:13px;color:#c0cec7}
+    .chart {grid-template-columns:repeat(12,minmax(0,1fr));gap:2px}
+    .chart button {display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:8px;min-height:110px;color:#bbb;font-size:11px;padding:0}
+    .chart i,.genre-meter i {width:75%;display:block;border-radius:4px;background:#537b6a}
+    .chart button[aria-pressed=true] i,.genre-meter i {background:var(--mint)}
+    .genre-meter i {height:5px;margin:6px 0 14px}
+    .history-grid {grid-template-columns:repeat(3,minmax(0,1fr));margin-top:14px}
+    .four {grid-template-columns:repeat(4,minmax(0,1fr));max-width:570px;margin:16px 0}
+    .four .mini :is(b,small){display:none}
+    .card-preview {max-width:230px;margin:0 auto 15px}
+    .card-preview canvas {display:block;width:100%;border-radius:12px}
+    #studio-nav {padding:0 var(--edge) 16px}
+    .pills,.collection-tools {display:flex;gap:7px;align-items:center;overflow-x:auto;scrollbar-width:none}
+    .pills button,.collection-tools .quick-pick,.collection-tools select {display:inline-flex;align-items:center;justify-content:center;gap:6px;
+      white-space:nowrap;flex:none;border-radius:30px;background:#ffffff0b;border:1px solid #ffffff1f;color:#eee;font-size:13px;padding:9px 13px;font-weight:600;min-height:40px}
+    .pills svg {width:16px;height:16px}
+    .collection-tools {justify-content:flex-start;flex-wrap:wrap}
+    .collection-tools select {width:auto;max-width:135px;margin:0;color-scheme:dark;background:#161717}
+    .collection-tools .quick-pick {color:#adebc9;background:#15241d;border-color:#a6e2bf40}
+    .collection-tools span[role=status]{margin-left:auto}
+    .film-tools {margin:12px 0 20px}
+    .more-films {padding:6px 0 28px;border-bottom:1px solid #ffffff1c;min-width:0}
+    .more-films a {color:#a6e2bf;font-weight:600}
+    .more-films small {display:block;font-size:12px;margin:8px 0}
+    #main #grid.shelves {display:block;min-width:0;overflow-x:hidden}
+    .shelves section {margin:0 0 28px;min-width:0}
+    .shelves h2 {display:flex;align-items:center;gap:10px;font-size:clamp(18px,2vw,24px);letter-spacing:-.035em;margin:0 0 14px}
+    .shelves h2 svg {width:21px;height:21px;color:#a6e2bf}
+    .recent-search {margin-bottom:20px}
+    .rack {display:grid;grid-auto-flow:column;grid-auto-columns:clamp(112px,30vw,166px);gap:13px;overflow-x:auto;
+      overscroll-behavior-x:contain;scroll-snap-type:x proximity;scrollbar-width:thin;scrollbar-color:#ffffff21 transparent;color:#aaa;font-size:13px;padding-bottom:7px}
+    .mini {width:100%;padding:0;display:flex;flex-direction:column;gap:5px;align-items:flex-start;text-align:left;scroll-snap-align:start;
+      color:#fafafa;font-size:13px;line-height:1.35;min-width:0;overflow-wrap:anywhere}
+    .mini img,.shimmer {display:block;width:100%;aspect-ratio:2/3;background:#1f2021;object-fit:cover;border-radius:9px}
+    .mini img {margin-bottom:4px}
+    .mini small {margin:0;color:#a4a4a8;font-size:12px}
+    .shimmer {background:linear-gradient(105deg,#191a1c 30%,#27292b 48%,#191a1c 66%);background-size:260% 100%}
+    .details-body>.shimmer {max-width:240px;margin:10vh auto}
+    .reveal .mini {margin:18px auto 0;max-width:175px}
+    #watched-notice {display:flex;align-items:center;gap:10px;position:fixed;z-index:200;bottom:calc(86px + env(safe-area-inset-bottom));left:50%;
+      transform:translateX(-50%);background:#222425;border:1px solid #ffffff28;box-shadow:0 8px 40px #0008;
+      padding:6px 16px;border-radius:19px;width:min(420px,94vw);font-size:14px;color:#fff}
+    #watched-notice span {flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    #watched-notice button {color:#a6e2bf;min-height:40px;font-weight:700}
+    .opening {font:800 44px Manrope,sans-serif;letter-spacing:-.06em}
+    .opening span {color:#a6e2bf}
+    .movie-info h2 {-webkit-touch-callout:none;user-select:none;-webkit-user-select:none;pointer-events:auto}
+    .pulse-icon {position:fixed;z-index:250;color:#a6e2bf;width:28px;height:28px;transform:translate(-50%,-50%);pointer-events:none}
+    .pulse-icon svg {width:100%;height:100%}
+    .film-hero {background:radial-gradient(ellipse at 30% 5%,var(--art-tone,#253331),transparent 80%)}
+    @media(max-width:480px){
+      #studio {margin:auto auto 0;width:100%;max-width:100%;border-radius:22px 22px 0 0;padding-bottom:env(safe-area-inset-bottom)}
+      .studio-body {padding:16px}
+      .pills button,.collection-tools select,.collection-tools .quick-pick {font-size:12px;padding:8px 10px}
+      .collection-tools select {max-width:116px}
+      .collection-tools:has(.quick-pick) span[role=status]{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+    }
+    @keyframes arrive {from{opacity:0;translate:0 10px}to{opacity:1;translate:0 0}}
+    @keyframes light {to{background-position:-160% 0}}
+    @keyframes pulse {0%{scale:.7}100%{scale:2;opacity:0}}
+    @media(prefers-reduced-motion:no-preference){
+      .people,.film-hero,.film-body,.studio-body,.opening,.reveal .mini,#grid.shelves section {animation:arrive .28s ease-out}
+      .shimmer {animation:light 1.5s linear infinite}
+      .pulse-icon {animation:pulse .45s ease-out forwards}
+      button:active {scale:.97}
+      .mini img {transition:filter .2s}
+      .mini:hover img {filter:brightness(1.13)}
+    }
+    @media(prefers-reduced-motion:reduce){.pulse-icon{display:none}}
+    .pills,.rack,.pills button,.rack button {touch-action:pan-x pan-y}
+    .rack:not(:has(.mini,.shimmer)) {display:block}
+    .film-hero .film-art {opacity:.8}
+    .film-hero:has(.film-art) {background:linear-gradient(145deg,var(--art-tone,#364d49),#080808 95%)}
+
+  `;
   if (movies.length) render();
 })();
 

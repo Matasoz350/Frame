@@ -2085,7 +2085,7 @@
         <article class="movie" data-id="${movie.id}">
           <img
             class="backdrop"
-            src="${escapeHTML(movie.poster)}"
+            src="${escapeHTML(window.framePlayback?.saver?movie.poster.replace("/w780/","/w342/"):movie.poster)}"
             alt=""
             aria-hidden="true"
             loading="lazy"
@@ -2928,7 +2928,7 @@
 
       if (
         view !== "feed" ||
-        $("#details-dialog").open ||
+        window.frameSheetOpen || $("#details-dialog").open ||
         ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)
       ) {
         return;
@@ -3252,7 +3252,7 @@
 })();
 </script>
 
-<script src="./frame-live.js?v=28"></script>
+<script src="./frame-live.js?v=29"></script>
 </body>
 </html>
 

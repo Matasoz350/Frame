@@ -24,7 +24,7 @@ const request=(path,key="dummy")=>route(new URL("https://example.org"+path),{OMD
  const src=js.slice(js.indexOf("  const scores = new Map()"),js.indexOf("  releaseLabel = function"));
  const storage=new Map();
  const rating={},tile={classList:{contains:()=>true}},row={classList:{contains:()=>false},querySelector:()=>rating};
- const ctx={localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},posterAttributes:()=>"",api:async p=>(await request(p)).json(),document:{querySelectorAll:()=>[row,tile]},minutesLabel:()=>"",icon:()=>"",escapeHTML:x=>x,ratingLabel:m=>m.rating.toFixed(1)};
+ const ctx={personalLabel:()=>"",localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},posterAttributes:()=>"",api:async p=>(await request(p)).json(),document:{querySelectorAll:()=>[row,tile]},minutesLabel:()=>"",icon:()=>"",escapeHTML:x=>x,ratingLabel:m=>m.rating.toFixed(1)};
  vm.runInNewContext(src+";this.load=loadRating;",ctx);
  const initial=ctx.movieMetadata(movie);
  assert.match(initial,/class="imdb">IMDb/);
