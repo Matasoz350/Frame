@@ -2518,6 +2518,97 @@
     document.getElementById("restart-button").click();
   }, true);
 
+  document.addEventListener("keydown", e => {
+    if (e.key === "Tab") document.documentElement.classList.add("keyboard-nav");
+  }, true);
+  document.addEventListener("pointerdown", () => document.documentElement.classList.remove("keyboard-nav"), true);
+
+  // Slide only the current landscape card. Native vertical scrolling stays enabled.
+  const widePhone = matchMedia("(orientation:landscape) and (max-height:550px) and (pointer:coarse)");
+  let expandedCard = null;
+  let drag = null;
+  let suppressTap = false;
+
+  function setWideVideo(card, expanded) {
+    card.classList.remove("wide-drag");
+    card.style.removeProperty("--drag-width");
+    card.classList.toggle("wide-video", expanded);
+    const toggle = card.querySelector(".wide-toggle");
+    toggle.setAttribute("aria-expanded", String(!expanded));
+    toggle.setAttribute("aria-label", expanded ? "Show movie details" : "Hide movie details");
+    expandedCard = expanded ? card : null;
+  }
+
+  function restorePanel() {
+    if (drag?.moving) setWideVideo(drag.card, false);
+    drag = null;
+    if (expandedCard) setWideVideo(expandedCard, false);
+  }
+  widePhone.addEventListener("change", restorePanel);
+  feed.addEventListener("scroll", () => {
+    const card = expandedCard || drag?.card;
+    if (card && Math.abs(feed.scrollTop - card.offsetTop) > 8) restorePanel();
+  }, {passive:true});
+  new MutationObserver(() => {
+    if ((expandedCard && !expandedCard.isConnected) || feed.hidden) restorePanel();
+  }).observe(feed, {childList:true, attributes:true, attributeFilter:["hidden"]});
+
+  feed.addEventListener("pointerdown", e => {
+    suppressTap = false;
+    if (!widePhone.matches || !e.isPrimary || e.button !== 0) return;
+    const card = e.target.closest(".movie");
+    if (!card || Math.abs(card.offsetTop - feed.scrollTop) > 8) return;
+    const panel = card.querySelector(".movie-info");
+    const start = panel.getBoundingClientRect().left - card.getBoundingClientRect().left;
+    if (card !== expandedCard && !e.target.closest(".movie-info,.movie-actions,.wide-toggle")) return;
+    drag = {card, id:e.pointerId, x:e.clientX, y:e.clientY, start, width:panel.offsetWidth,
+      expanded:card === expandedCard, time:e.timeStamp, moving:false};
+  });
+  feed.addEventListener("pointermove", e => {
+    if (!drag || drag.id !== e.pointerId) return;
+    const dx = e.clientX - drag.x;
+    const dy = e.clientY - drag.y;
+    const card = drag.card;
+    if (!drag.moving) {
+      if (Math.max(Math.abs(dx), Math.abs(dy)) < 9) return;
+      if (Math.abs(dx) < Math.abs(dy)*1.25) { drag=null; return; }
+      drag.moving = true;
+      suppressTap = true;
+      cancelHold();
+      cancelTap();
+      card.setPointerCapture?.(e.pointerId);
+      card.classList.add("wide-drag");
+    }
+    const width = Math.min(card.clientWidth, Math.max(card.clientWidth-drag.width, drag.start+dx));
+    card.style.setProperty("--drag-width", width+"px");
+  });
+  function finishSlide(e) {
+    if (!drag || (e.pointerId != null && drag.id !== e.pointerId)) return;
+    const swipe = drag;
+    drag = null;
+    if (!swipe.moving) return;
+    const dx = e.clientX - swipe.x;
+    const threshold = e.timeStamp-swipe.time < 250 ? 26 : swipe.width*.28;
+    const commit = e.type === "pointerup" && Math.abs(dx) >= threshold;
+    setWideVideo(swipe.card, commit ? dx > 0 : swipe.expanded);
+  }
+  window.addEventListener("pointerup",finishSlide);
+  window.addEventListener("pointercancel",finishSlide);
+  window.addEventListener("blur",finishSlide);
+  feed.addEventListener("click", e => {
+    if (suppressTap && e.detail !== 0) {
+      suppressTap = false;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+    const button = e.target.closest(".wide-toggle");
+    if (button && widePhone.matches) {
+      const card = button.closest(".movie");
+      setWideVideo(card, card !== expandedCard);
+    }
+  }, true);
+
   const trailerCache = new Map();
   async function trailerKeys(movie) {
     const details = await fullMovie(movie).catch(()=>movie);
@@ -3298,7 +3389,9 @@
       .trailer-countdown {left:16px;top:calc(105px + env(safe-area-inset-top,0px))}
       .header-button.trailer-sound {width:37px;height:37px;min-height:37px}
     }
-    .wide-summary {display:none}
+    .back-pill:focus {outline:none;box-shadow:none}
+    html.keyboard-nav .back-pill:focus-visible {border-color:#a6e2bf;color:#a6e2bf}
+    .wide-toggle,.wide-summary {display:none}
     .wide-cast button {grid-template-columns:minmax(0,1fr)}
     @media (orientation:landscape) and (max-height:550px) and (pointer:coarse) {
       body {display:grid;grid-template-columns:54px minmax(0,1fr);grid-template-rows:minmax(0,1fr);
@@ -3349,6 +3442,23 @@
       .movie-info .details-button {margin:0;min-height:38px;flex:none;font-size:12px;gap:4px;
         padding:0 10px;border-radius:22px}
       .movie .movie-actions {display:flex;right:12px;bottom:10px;gap:5px}
+      .movie {--stage:var(--media);--slide:360ms cubic-bezier(.22,.75,.22,1)}
+      .movie.wide-video {--stage:100%}
+      .movie.wide-drag {--stage:var(--drag-width);--slide:0s}
+      .movie .poster,.movie .backdrop,.movie .feed-player {
+        width:var(--stage);transition:width var(--slide), opacity .4s ease}
+      .movie .movie-info {left:var(--stage);right:auto;width:calc(100% - var(--media));
+        transition:left var(--slide)}
+      .movie .movie-actions {right:calc(var(--buttons-edge,12px) + var(--media) - var(--stage));
+        transition:right var(--slide)}
+      .movie.wide-video:not(.wide-drag) :is(.movie-info,.movie-actions) {
+        visibility:hidden;transition:left var(--slide),right var(--slide),visibility 0s 360ms}
+      .movie .wide-toggle {display:grid;place-items:center;position:absolute;z-index:2;
+        top:50%;left:var(--stage);transform:translate(-100%,-50%);width:38px;height:62px;
+        padding:0;transition:left var(--slide)}
+      .wide-toggle svg {width:23px;height:46px;padding:4px;border-radius:20px;
+        background:#09090999;border:1px solid #ffffff38;color:white;transition:transform var(--slide)}
+      .wide-video .wide-toggle svg {transform:rotate(180deg)}
       .movie-actions .action {padding:0;gap:0}
       .movie-actions .action > span:last-child {display:none}
       .movie-actions .action-circle {width:38px;height:38px}
@@ -3371,12 +3481,12 @@
     @media (orientation:landscape) and (pointer:coarse) and (max-height:550px) and (max-width:730px) {
       body #main {--media:52%}
       .movie-info .details-button svg {display:none}
-      .movie .movie-actions {gap:3px;right:6px}
+      .movie .movie-actions {gap:3px;--buttons-edge:6px}
       .movie .movie-info {padding-left:10px}
       .movie-actions .action-circle {width:34px;height:36px}
     }
     @media(prefers-reduced-motion:reduce) {
-      .feed-player {transition:none}
+      .movie :is(.feed-player,.movie-info,.movie-actions,.poster,.backdrop,.wide-toggle,.wide-toggle svg) {transition:none!important}
       .trailer-countdown i {display:none}
     }
   `;
