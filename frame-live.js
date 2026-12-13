@@ -3412,7 +3412,7 @@
     .wide-toggle,.wide-summary {display:none}
     .wide-cast button {grid-template-columns:minmax(0,1fr)}
     @media (orientation:landscape) and (max-height:550px) and (pointer:coarse) {
-      body {display:grid;grid-template-columns:54px minmax(0,1fr);grid-template-rows:minmax(0,1fr);
+      body {--rail:48px;display:grid;grid-template-columns:var(--rail) minmax(0,1fr);grid-template-rows:minmax(0,1fr);
         padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
       body .sidebar {position:static;height:auto;min-height:0;padding:0;justify-content:center;
         border:0;border-right:1px solid #ffffff17;overflow-y:auto}
@@ -3423,8 +3423,8 @@
         justify-content:center;align-items:center;border-radius:14px}
       .navigation .nav-button.active {background:#ffffff10;color:#a6e2bf}
       .navigation .nav-button svg {width:21px;height:21px}
-      body #main {position:relative;inset:auto;min-height:0;height:100%;--bar:48px;--media:56%}
-      #main > .header {height:var(--bar);padding:4px 8px!important;background:#090909;gap:4px}
+      body #main {position:relative;inset:auto;min-height:0;height:100%;--bar:44px;--media:min(62%,calc(100% - 276px))}
+      #main > .header {height:var(--bar);padding:3px 8px!important;background:#090909;gap:4px}
       body[data-view="feed"] #main .header {justify-content:flex-end}
       .header h1 {font-size:20px}
       .header-actions {gap:4px}
@@ -3437,17 +3437,14 @@
       .movie .poster,.movie .backdrop {inset:0;width:var(--media);height:100%;object-fit:contain}
       .movie .backdrop {object-fit:cover;filter:blur(32px) brightness(.42)}
       .movie::after {display:none}
-      /* Keep the iframe out of grid sizing as the drawer changes the available width. */
-      .movie .feed-player {inset:0 auto 0 0;display:block;height:100%;background:#000;container-type:size}
-      .movie .feed-player iframe {
-        position:absolute;inset:0;margin:auto;min-width:0;min-height:0;
-        width:100%;height:100%;max-width:100%;max-height:100%
+      /* Use the full split pane, then reserve the rail's mirror on the right
+         as the drawer clears it. The player fits the original video ratio. */
+      .movie .feed-player {
+        inset:0 auto 0 0;display:block;height:100%;background:#000;
+        max-width:calc(100% - var(--rail) - env(safe-area-inset-left) + env(safe-area-inset-right))
       }
-      @supports (width:1cqw) and (container-type:size) {
-        .movie .feed-player iframe {
-          width:min(100%,calc(100cqh * 16 / 9));
-          height:min(100%,calc(100cqw * 9 / 16))
-        }
+      .movie .feed-player iframe {
+        position:absolute;inset:0;margin:0;width:100%;height:100%;min-width:0;min-height:0
       }
       .movie .trailer-countdown {top:10px;left:10px;font-size:10px;padding:7px 11px 9px}
       .movie .movie-info {inset:0 0 0 var(--media);display:flex;flex-direction:column;align-items:flex-start;
@@ -3507,7 +3504,7 @@
       .wide-summary p {-webkit-line-clamp:2}
     }
     @media (orientation:landscape) and (pointer:coarse) and (max-height:550px) and (max-width:730px) {
-      body #main {--media:52%}
+      body #main {--media:clamp(50%,calc(100% - 230px),60%)}
       .movie-info .details-button svg {display:none}
       .movie .movie-actions {gap:3px;--buttons-edge:6px}
       .movie .movie-info {padding-left:10px}

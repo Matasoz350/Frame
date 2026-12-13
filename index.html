@@ -19,6 +19,20 @@
 
   <title>Frame — Find your next film</title>
   <script>
+    // Let WebKit apply the landscape safe area once, outside the embedded player.
+    // Restore edge-to-edge portrait layout as soon as the phone turns upright.
+    if (/iPhone|iPod/.test(navigator.userAgent)) {
+      const viewport = document.querySelector('meta[name="viewport"]');
+      const portrait = viewport.content;
+      const landscape = matchMedia("(orientation:landscape) and (max-height:550px)");
+      const fitViewport = () => {
+        const content = landscape.matches ? portrait.replace("viewport-fit=cover","viewport-fit=contain") : portrait;
+        if (viewport.content !== content) viewport.content = content;
+      };
+      landscape.addEventListener("change", fitViewport);
+      fitViewport();
+    }
+
     // Frame restores its own movie and list positions.
     if ("scrollRestoration" in history) history.scrollRestoration = "manual";
   </script>
@@ -3238,7 +3252,7 @@
 })();
 </script>
 
-<script src="./frame-live.js?v=27"></script>
+<script src="./frame-live.js?v=28"></script>
 </body>
 </html>
 

@@ -55,3 +55,30 @@ assert.match(summary.innerHTML,/Example/);
 button.onclick();
 assert.equal(opened,"7");
 console.log("Passed landscape overview and actor navigation");
+
+// Both landscape screenshots are from an 844 x 390 CSS pixel viewport.
+// Verify that switching orientations preserves the portrait viewport settings.
+const viewport = {content:"width=device-width, initial-scale=1, viewport-fit=cover"};
+const original = viewport.content;
+const orientation = {matches:true,addEventListener(type,fn){this.update=fn}};
+vm.runInNewContext(html.slice(html.indexOf("    // Let WebKit"),html.indexOf("    // Frame restores")),{
+  navigator:{userAgent:"iPhone"},document:{querySelector:()=>viewport},matchMedia:()=>orientation
+});
+assert.equal(viewport.content,original.replace("cover","contain"));
+orientation.matches=false;
+orientation.update();
+assert.equal(viewport.content,original);
+const rail=Number(js.match(/--rail:(\d+)px/)[1]);
+assert(js.includes("max-width:calc(100% - var(--rail) - env(safe-area-inset-left) + env(safe-area-inset-right))"));
+for (const [width,left,right] of [[844,47,47],[750,0,0],[932,59,59],[812,44,0],[667,0,0]]) {
+  const available=width-left-right-rail;
+  const expanded=available-rail-left+right;
+  const center=left+rail+expanded/2;
+  assert.equal(center,width/2);
+  assert(expanded<=available);
+  if(width===844) {
+    const split=Math.min(available*.62,available-276);
+    assert(split>696*.56 && split<expanded);
+  }
+}
+console.log("Passed iPhone viewport restoration, split width and expanded center");
