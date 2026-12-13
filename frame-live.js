@@ -346,12 +346,9 @@
       border-radius: 24px;
       color: white;
     }
-    .tmdb-score {
-      padding: 3px 5px;
-      border-radius: 3px;
-      background: #90cea1;
-      color: #102820;
-      font: 800 9px Arial, sans-serif;
+    [data-score-id] .rating {
+      min-width: 3ch;
+      font-variant-numeric: tabular-nums;
     }
     .live-credit {
       color: #999;
@@ -914,7 +911,10 @@
 
       activeState.anchor = movie.id;
       hydrateVisible(movie.id);
-    }, 1000);
+      // Warm only the next poster after the swipe settles.
+      const next = card.nextElementSibling;
+      if (next?.matches(".movie")) hydrateVisible(Number(next.dataset.id));
+    }, 300);
   }
 
   function refreshRuntime(movie, failed = false) {
@@ -928,9 +928,9 @@
   async function hydrateVisible(id) {
     const movie = bank.get(id);
     if (!movie?.tmdbId) return;
-    if (movie.loaded) { loadRating(movie); return refreshRuntime(movie); }
+    if (movie.loaded) { refreshRuntime(movie); return loadRating(movie); }
     try {
-      loadRating(await fullMovie(movie));
+      return loadRating(await fullMovie(movie));
     } catch {
       refreshRuntime(movie, true);
     }
@@ -963,6 +963,38 @@
     `;
   }
 
+  // Limit grid work to tiles that stay visible, with two lookups at a time.
+  let gridVersion=0, gridTimer, gridBusy=0;
+  const queuedTiles=new Set();
+  async function drainTiles() {
+    while (gridBusy<2 && queuedTiles.size && !grid.hidden && !document.hidden) {
+      const tile=queuedTiles.values().next().value;
+      queuedTiles.delete(tile);
+      const id=Number(tile.dataset.scoreId);
+      if (!tile.isConnected || scores.get(id)?.expires>Date.now() || pauseRatingsUntil>Date.now()) continue;
+      gridBusy++;
+      hydrateVisible(id).finally(()=>{gridBusy--;drainTiles();});
+    }
+  }
+  let tileObserver;
+  function watchTiles() {
+    tileObserver?.disconnect();
+    clearTimeout(gridTimer);
+    queuedTiles.clear();
+    const version=++gridVersion;
+    if (grid.hidden || typeof IntersectionObserver==="undefined") return;
+    tileObserver=new IntersectionObserver(entries=>{
+      if(version!==gridVersion) return;
+      for(const entry of entries) {
+        if(entry.isIntersecting) queuedTiles.add(entry.target);
+        else queuedTiles.delete(entry.target);
+      }
+      clearTimeout(gridTimer);
+      gridTimer=setTimeout(drainTiles,450);
+    },{root:grid});
+    grid.querySelectorAll(".tile-score").forEach(tile=>tileObserver.observe(tile));
+  }
+
   function paint(state) {
     if (state !== activeState) return;
 
@@ -989,6 +1021,7 @@
       grid.scrollTop = state.gridTop;
     }
 
+    watchTiles();
     target.style.scrollBehavior = previousBehavior;
     displayedState = state;
     displayedView = view;
@@ -1349,9 +1382,26 @@
   // Keep the original discovery score for ranking.
   const scores = new Map(), ratingRequests = new Map();
   let pauseRatingsUntil = 0;
+  const cacheName = "frame-imdb-scores-v1";
+  try {
+    const rows = JSON.parse(localStorage.getItem(cacheName) || "[]");
+    for (const [id,rating,expires] of rows.slice(-300)) {
+      if (Number.isSafeInteger(id) && Number.isFinite(rating) && rating>=1 && rating<=10 &&
+          Number.isFinite(expires) && expires>Date.now()) {
+        scores.set(id,{rating,ratingSource:"IMDb",expires});
+      }
+    }
+  } catch { /* Storage is optional. */ }
+
   function displayScore(movie) {
     const cached = scores.get(movie.id);
-    return cached?.expires > Date.now() ? cached : movie;
+    if (cached?.expires > Date.now()) return cached;
+    if (movie.ratingSource==="IMDb" || (!movie.tmdbId && movie.id>=0 && !movie.ratingSource)) return movie;
+    return {rating:null,ratingSource:"IMDb"};
+  }
+
+  function scoreText(score) {
+    return Number.isFinite(score.rating) ? ratingLabel(score) : "—";
   }
 
   async function loadRating(movie) {
@@ -1361,18 +1411,22 @@
     if (ratingRequests.has(key)) return ratingRequests.get(key);
     const task = api("/imdb/" + key).then(data => {
       const rating = data.imdbRating;
-      if (data.imdbID !== key || !Number.isFinite(rating) || rating < 1 || rating > 10) return;
+      if (data.imdbID !== key) return;
+      if (!Number.isFinite(rating) || rating < 1 || rating > 10) {
+        scores.set(movie.id,{rating:null,ratingSource:"IMDb",expires:Date.now()+3600000});
+        return;
+      }
       scores.set(movie.id,{rating,ratingSource:"IMDb",expires:Date.now()+86400000});
+      try {
+        const rows = Array.from(scores, ([id,s])=>[id,s.rating,s.expires]).slice(-300);
+        localStorage.setItem(cacheName,JSON.stringify(rows));
+      } catch { /* In-memory caching still works. */ }
       for (const row of document.querySelectorAll('[data-score-id="'+movie.id+'"]')) {
         if (row.classList.contains("tile-score")) {
           row.textContent="IMDb "+rating.toFixed(1);
           continue;
         }
-        const badge=row.querySelector(".tmdb-score, .imdb");
-        badge.className="imdb";
-        badge.textContent="IMDb";
         row.querySelector(".rating").textContent=rating.toFixed(1);
-        row.querySelector(".out-of").hidden=false;
       }
     }).catch(error=>{
       if (/daily limit/i.test(error.message)) pauseRatingsUntil=Date.now()+3600000;
@@ -1385,18 +1439,15 @@
 
   movieMetadata = function (movie) {
     const score = displayScore(movie);
-    const tmdb = score.ratingSource === "TMDB";
     const runtime = movie.tmdbId && !movie.loaded
       ? "Runtime loading…"
       : minutesLabel(movie.runtime);
 
     return `
       <div class="metadata" data-score-id="${Number(movie.id)}">
-        <span class="${tmdb ? "tmdb-score" : "imdb"}">
-          ${tmdb ? "TMDB" : "IMDb"}
-        </span>
-        <strong class="rating">${ratingLabel(score)}</strong>
-        <span class="out-of" ${Number.isFinite(score.rating) ? "" : "hidden"}>/ 10</span>
+        <span class="imdb">IMDb</span>
+        <strong class="rating">${scoreText(score)}</strong>
+        <span class="out-of">/ 10</span>
         <span class="movie-year">${escapeHTML(movie.year || "TBA")}</span>
         <span class="runtime">${icon("clock")}${runtime}</span>
       </div>
@@ -1411,7 +1462,7 @@
           alt="${escapeHTML(movie.title)} poster" loading="lazy">
         <strong>${escapeHTML(movie.title)}</strong>
         <small>
-          <span class="tile-score" data-score-id="${Number(movie.id)}">${score.ratingSource === "TMDB" ? "TMDB" : "IMDb"} ${ratingLabel(score)}</span> · ${escapeHTML(movie.year || "TBA")}
+          <span class="tile-score" data-score-id="${Number(movie.id)}">IMDb ${scoreText(score)}</span> · ${escapeHTML(movie.year || "TBA")}
           ${movie.runtime ? " · " + minutesLabel(movie.runtime) : ""}
         </small>
       </button>
@@ -2169,7 +2220,7 @@
         <p>Discover movies from TMDB with a feed influenced by your watchlist.</p>
         <p>Fresh feeds exclude saved movies and films already viewed
           on this browser. Returning to a feed keeps your place.</p>
-        <p>IMDb ratings via <a href="https://www.omdbapi.com/" target="_blank" rel="noopener noreferrer">OMDb</a> (CC BY-NC 4.0) appear as films are opened or viewed. The minimum rating filter uses IMDb. TMDB provides fallback scores and ranking. Older saved titles may show historical IMDb scores.</p>
+        <p>IMDb ratings via <a href="https://www.omdbapi.com/" target="_blank" rel="noopener noreferrer">OMDb</a> (CC BY-NC 4.0) appear as films are opened or viewed. The minimum rating filter uses IMDb. A dash means the IMDb score is pending or unavailable. TMDB supplies the discovery ranking. Older saved titles may show historical IMDb scores.</p>
         <p>Guest lists and viewing history stay on this device. Signed-in accounts sync your watchlist, watched films and favorite actors.</p>
         <p><a href="https://www.themoviedb.org" target="_blank"
           rel="noopener noreferrer">Movie data and images: TMDB</a></p>
@@ -2220,7 +2271,7 @@
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) clearTimeout(seenTimer);
-    else scheduleSeen();
+    else { scheduleSeen(); drainTiles(); }
   });
 
   // The input listener resolves the current renderer when typing.

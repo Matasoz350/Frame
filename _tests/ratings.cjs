@@ -22,14 +22,35 @@ const request=(path,key="dummy")=>route(new URL("https://example.org"+path),{OMD
  assert.equal((await request(path,"")).status,503);
  assert.equal(calls,0);
  const src=js.slice(js.indexOf("  const scores = new Map()"),js.indexOf("  releaseLabel = function"));
- const ctx={api:async p=>(await request(p)).json(),document:{querySelectorAll:()=>[]},minutesLabel:()=>"",icon:()=>"",escapeHTML:x=>x,ratingLabel:m=>m.rating.toFixed(1)};
+ const storage=new Map();
+ const rating={},tile={classList:{contains:()=>true}},row={classList:{contains:()=>false},querySelector:()=>rating};
+ const ctx={localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},posterAttributes:()=>"",api:async p=>(await request(p)).json(),document:{querySelectorAll:()=>[row,tile]},minutesLabel:()=>"",icon:()=>"",escapeHTML:x=>x,ratingLabel:m=>m.rating.toFixed(1)};
  vm.runInNewContext(src+";this.load=loadRating;",ctx);
- assert.match(ctx.movieMetadata(movie),/tmdb-score/);
+ const initial=ctx.movieMetadata(movie);
+ assert.match(initial,/class="imdb">IMDb/);
+ assert.match(initial,/>—</);
+ assert.doesNotMatch(initial+ctx.movieTile(movie),/TMDB|8\.5/);
+ assert.match(ctx.movieTile(movie),/IMDb —/);
  await Promise.all([ctx.load(movie),ctx.load(movie)]);
  assert.equal(calls,1);
  assert.match(ctx.movieMetadata(movie),/class="imdb"/);
  assert.match(ctx.movieMetadata(movie),/>8.7</);
  assert.equal(movie.rating,8.5);
+ assert.equal(rating.textContent,"8.7");
+ assert.equal(tile.textContent,"IMDb 8.7");
+ const restart={...ctx};
+ vm.runInNewContext(src+";this.load=loadRating;",restart);
+ assert.match(restart.movieMetadata(movie),/>8.7</);
+ assert.match(restart.movieTile(movie),/IMDb 8.7/);
+ await restart.load(movie);
+ assert.equal(calls,1);
+ for(const value of [null,11,0]){
+   const missing={...ctx,localStorage:null,api:async()=>({imdbID:id,imdbRating:value})};
+   vm.runInNewContext(src+";this.load=loadRating;",missing);
+   await missing.load(movie);
+   assert.match(missing.movieMetadata(movie),/>—</);
+   assert.doesNotMatch(missing.movieTile(movie),/TMDB|8\.5/);
+ }
  const res=await request(path);
  assert.deepEqual(await res.json(),{imdbID:id,imdbRating:8.7});assert.equal(calls,1);
  cache.clear();mode="limit";assert.equal((await request(path)).status,429);
