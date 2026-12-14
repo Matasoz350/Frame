@@ -2892,7 +2892,7 @@
       <h3>Playback on this device</h3>
       <label class="switch">Autoplay trailers<input type="checkbox" ${prefs.auto?"checked":""}></label>
       <label>Start trailer after<select>${[3,5,8,10,15].map(n=>`<option value="${n}" ${prefs.seconds===n?"selected":""}>${n} seconds</option>`).join("")}</select></label>
-      <label class="switch">Data saver<input type="checkbox" ${prefs.saver?"checked":""}></label><p>Stops automatic playback and uses smaller poster images where available. Hold a poster to play.</p>
+      <label class="switch">Data saver<input type="checkbox" ${prefs.saver?"checked":""}></label><p>Stops automatic playback and uses smaller poster images where available. Tap Play or hold a poster to start a trailer.</p>
       <button class="mint">Save settings</button>
       ${account?'<h3>Account</h3><button class="quiet" id="manage">Picture & sign out</button>'+(typeof account.code==="object"?'<button class="quiet" id="backup">Create recovery file</button>':""):""}<p role="status"></p>`);
     let banner=journal.banner;
@@ -3470,6 +3470,39 @@
     return vimeoSDK;
   }
 
+  // Keep the tap in the original player session so iOS receives a user gesture.
+  function playPrompt(card,play){
+    const area=document.createElement("div");
+    area.className="trailer-prompt";
+    const button=document.createElement("button");
+    button.type="button";
+    button.setAttribute("aria-label","Play trailer");
+    button.innerHTML='<svg viewBox="0 0 32 32" aria-hidden="true"><path fill="currentColor" d="M10 6.8a1.6 1.6 0 0 1 2.4-1.4l15 9.2a1.65 1.65 0 0 1 0 2.8l-15 9.2a1.6 1.6 0 0 1-2.4-1.4Z"/></svg>';
+    button.onclick=event=>{event.stopPropagation();play();};
+    area.append(button);
+    card.append(area);
+    return area;
+  }
+  function waitForPlay(session,valid,play){
+    if(!valid()||session.awaitingTap)return;
+    clearTimeout(session.timeout);
+    clearTimeout(session.audioTimeout);
+    session.awaitingTap=true;
+    session.layer.classList.remove("starting","playing");
+    session.sound.hidden=true;
+    session.loading?.remove();
+    session.resume=()=>{
+      if(!valid()||!session.awaitingTap)return;
+      session.awaitingTap=false;
+      session.prompt?.remove();
+      session.sound.hidden=false;
+      session.layer.classList.add("starting");
+      session.host.append(session.loading);
+      play();
+    };
+    session.prompt=playPrompt(session.host,session.resume);
+  }
+
   async function startVimeo(session,id,valid,fallback) {
     const {host,detail}=session;
     session.timeout=setTimeout(fallback,6500);
@@ -3502,6 +3535,8 @@
       player.on("playing",()=>{
         if(!valid() || playing) return;
         playing=true;
+        session.awaitingTap=false;
+        session.prompt?.remove();
         clearTimeout(session.timeout);
         session.loading?.remove();
         layer.classList.remove("starting");
@@ -3512,7 +3547,16 @@
       await player.ready();
       if(!valid()) return;
       setupSound(session,host,adapter,valid);
-      await player.play();
+      const attempt=()=>player.play().catch(error=>{
+        if(!valid()||playing)return;
+        if(!detail && error?.name==="NotAllowedError"){
+          waitForPlay(session,valid,()=>{
+            session.timeout=setTimeout(fallback,6500);
+            attempt();
+          });
+        }else fallback();
+      });
+      await attempt();
     } catch {fallback();}
   }
 
@@ -3543,6 +3587,7 @@
     clearTimeout(old.timeout);
     clearTimeout(old.audioTimeout);
     clearInterval(old.soundCheck);
+    old.prompt?.remove();
     old.loading?.remove();
     old.sound?.remove();
     try { old.player?.destroy(); } catch { /* Frame already detached on suspend. */ }
@@ -3662,18 +3707,21 @@
               // A blocked sound request may deliver several events for one attempt.
               // Coalesce them and wait for the muted player to settle.
               let retries=0, retryPending=false;
-              session.retry = () => {
-                if (!valid() || retryPending || session.awaitingTap) return;
+              session.retry = (blocked=false) => {
+                if (!valid() || session.awaitingTap) return;
+                // A second explicit denial after a muted retry needs a tap.
+                const denied = blocked && !detail && retries>0 && target.getPlayerState()!==1;
+                if(retryPending && !denied) return;
                 clearTimeout(session.audioTimeout);
-                if (retries>=2) {
+                if (denied || retries>=2) {
+                  retryPending=false;
                   if(detail) return fail();
-                  clearTimeout(session.timeout);
-                  session.awaitingTap=true;
-                  layer.classList.remove("starting","playing");
-                  session.sound.hidden=true;
-                  session.loading.textContent="Autoplay blocked · Tap the poster";
-                  host.append(session.loading);
-                  return;
+                  return waitForPlay(session,valid,()=>{
+                    session.setSound(false);
+                    session.timeout=setTimeout(fail,12000);
+                    session.audioTimeout=setTimeout(check,1800);
+                    target.playVideo();
+                  });
                 }
                 retryPending=true;
                 session.triedAudio=true;
@@ -3684,17 +3732,6 @@
                   session.audioTimeout=setTimeout(check,1800);
                   target.playVideo();
                 },retries ? 500 : 120);
-              };
-              session.resume=()=>{
-                if(!valid() || !session.awaitingTap) return;
-                session.awaitingTap=false;
-                session.loading.textContent="Starting trailer…";
-                session.sound.hidden=false;
-                layer.classList.add("starting");
-                session.setSound(false);
-                session.timeout=setTimeout(fail,12000);
-                session.audioTimeout=setTimeout(check,1800);
-                target.playVideo();
               };
               function check() {
                 if(!valid()) return;
@@ -3709,6 +3746,7 @@
                 clearTimeout(session.audioTimeout);
                 retryPending=false;
                 session.awaitingTap=false;
+                session.prompt?.remove();
                 session.sound.hidden=false;
                 session.loading?.remove();
                 layer.classList.remove("starting");
@@ -3733,7 +3771,7 @@
             if (!session.preparing) session.begin();
           },
           onAutoplayBlocked() {
-            if (valid()) session.retry?.();
+            if (valid()) session.retry?.(true);
           },
           onStateChange({data}) {
             if (!valid()) return;
@@ -3777,7 +3815,7 @@
     const movie = bank.get(Number(card.dataset.id));
     if (!movie) return;
     const prefs=window.framePlayback;
-    if(prefs && (!prefs.auto || prefs.saver)) return;
+    const manualOnly=prefs && (!prefs.auto || prefs.saver);
     const delay=prefs?.seconds ? prefs.seconds*1000 : AUTO_MS;
     const duration=Math.min(3000,delay);
     const pending = countdown = {deadline: performance.now() + delay};
@@ -3790,6 +3828,10 @@
         if (!keys.length) return clearCountdown();
         pending.card = card;
         pending.keys = keys;
+        if(manualOnly){
+          pending.badge=playPrompt(card,()=>{if(valid())playTrailer(movie,card,false,true);});
+          return;
+        }
         const preferVimeo=keys[0].startsWith("vimeo:");
         (preferVimeo ? loadVimeo() : youtube()).catch(() => {}); // Warm up the API before the countdown.
         pending.timer = setTimeout(showCountdown, Math.max(0, pending.deadline - performance.now() - duration));
@@ -3969,6 +4011,19 @@
       opacity:0;
       pointer-events:none;
       transition:opacity .5s ease;
+    }
+    .trailer-prompt {
+      position:absolute;inset:0 auto 0 0;width:var(--stage,100%);z-index:2;
+      display:grid;place-items:center;pointer-events:none;transition:width var(--slide,0s)
+    }
+    .trailer-prompt button {
+      pointer-events:auto;display:grid;place-items:center;width:68px;height:68px;padding:0;
+      color:#fff;background:#090c0ebd;border:1px solid #ffffff70;border-radius:50%;
+      box-shadow:0 4px 22px #0006;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)
+    }
+    .trailer-prompt svg {width:35px;height:35px;pointer-events:none}
+    @media(prefers-reduced-motion:no-preference){
+      .trailer-prompt button {animation:trailer-appear 220ms ease-out both}
     }
     .feed-player.starting {opacity:.55;transition:opacity .2s ease}
     .feed-player.playing {opacity:1}
@@ -4220,6 +4275,7 @@
         inset:0 auto 0 0;display:block;height:100%;background:#000;
         max-width:calc(100% - var(--rail) - env(safe-area-inset-left) + env(safe-area-inset-right))
       }
+      .movie .trailer-prompt {max-width:calc(100% - var(--rail) - env(safe-area-inset-left) + env(safe-area-inset-right))}
       .movie .feed-player iframe {
         position:absolute;inset:0;margin:0;width:100%;height:100%;min-width:0;min-height:0
       }

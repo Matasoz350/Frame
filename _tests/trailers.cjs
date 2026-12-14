@@ -53,7 +53,7 @@ class VimeoPlayer{
  on(name,cb){this.handlers[name]=cb}
  ready(){return mode==="hang"?new Promise(()=>{}):Promise.resolve()}
  async setMuted(value){this.muted=value}
- async play(){if(mode==="blocked")throw Error("private");this.handlers.playing()}
+ async play(){if(mode==="low")throw {name:"NotAllowedError"};if(mode==="blocked")throw Error("private");this.handlers.playing()}
  async destroy(){this.destroyed=true}
 }
 window.Vimeo={Player:VimeoPlayer};
@@ -82,14 +82,37 @@ window.Vimeo={Player:VimeoPlayer};
  window.emit("pagehide");window.emit("pageshow");await advance(5100);feed.scrollTop=700;feed.emit("scroll");
  vmPlayers[2].handlers.error();await advance(5);assert.equal(players.length,2);
  window.emit("pagehide");assert.equal(tasks.size,0);
+ const prompt=card=>card.children.find(c=>c.className==="trailer-prompt")?.children[0];
  window.framePlayback={auto:false,saver:false,seconds:8};
  keys=["abc12345678"];
- window.emit("pageshow");await advance(9100);assert.equal(players.length,2);
+ window.emit("pageshow");await advance(9100);assert.equal(players.length,2);assert(prompt(card2));
  window.emit("pagehide");window.framePlayback.auto=true;window.framePlayback.saver=true;
- window.emit("pageshow");await advance(9100);assert.equal(players.length,2);
+ window.emit("pageshow");await advance(9100);assert.equal(players.length,2);assert(prompt(card2));
  window.emit("pagehide");window.framePlayback.saver=false;
  window.emit("pageshow");await advance(4500);assert.equal(players.length,2);
  await advance(3600);assert.equal(players.at(-1).state,1);assert.equal(players.length,3);
  window.emit("pagehide");
+ assert(!prompt(card2));
+ blockAll=true;
+ window.emit("pageshow");await advance(8400);
+ const waiting=players.at(-1),button=prompt(card2);
+ assert(button);assert.equal(button["aria-label"],"Play trailer");assert(sound().hidden);
+ assert(!badge(card2));
+ blockAll=false;
+ button.onclick({stopPropagation(){}});
+ assert.equal(players.at(-1),waiting);assert.equal(waiting.state,1);assert(!prompt(card2));
+ assert(!sound().hidden);
+ window.emit("pagehide");blockAll=true;
+ window.emit("pageshow");await advance(8400);
+ const stale=prompt(card2);
+ assert(stale);feed.scrollTop=0;feed.emit("scroll");assert(!prompt(card2));
+ blockAll=false;stale.onclick({stopPropagation(){}});await advance(8200);
+ assert.equal(players.at(-1).state,1);assert(!prompt(card1));
+ window.emit("pagehide");
+ mode="low";keys=["vimeo:1234567"];
+ window.emit("pageshow");await advance(8200);assert(prompt(card1));
+ mode="ok";prompt(card1).onclick({stopPropagation(){}});await advance(5);assert(!prompt(card1));
+ window.emit("pagehide");assert.equal(tasks.size,0);
+ console.log("Passed manual playback, blocked autoplay recovery, data saver and stale tap cleanup");
  console.log("Passed YouTube priority in feed and details, Vimeo-only playback, mute, errors, timeout and swipe");
 })().catch(e=>{console.error(e);process.exit(1)});
