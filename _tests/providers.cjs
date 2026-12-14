@@ -1,0 +1,12 @@
+const assert=require("node:assert/strict"),fs=require("node:fs");
+const js=fs.readFileSync("frame-live.js","utf8");
+const rows=Function("ehtml",js.slice(js.indexOf("  function providerRows"),js.indexOf("  function filmExtrasUI"))+"return providerRows")(v=>v.replaceAll("<","&lt;"));
+const url="https://www.themoviedb.org/movie/438631/watch?locale=LT";
+const p={provider_id:1,provider_name:"Test",logo_path:"/abc.jpg"};
+const result=rows({flatrate:[p,p],buy:[p],rent:[{provider_name:"<Title>",logo_path:"/bad\".png"}]},url);
+assert.equal(result.split("<img ").length-1,2);
+assert(result.includes("https://image.tmdb.org/t/p/w92/abc.jpg"));
+assert(result.includes(url)&&result.includes("&lt;Title>")&&!result.includes("bad"));
+assert(result.includes("Stream")&&result.includes("Rent")&&result.includes("Buy")&&!result.includes("Free"));
+assert.equal(rows(null,url),"");
+console.log("Passed grouped provider logos, duplicate removal and missing or invalid artwork");

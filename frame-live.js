@@ -3191,6 +3191,23 @@
       }
     });
   }
+  function providerRows(lt,url){
+    const groups={flatrate:"Stream",free:"Free",ads:"With ads",rent:"Rent",buy:"Buy"};
+    return Object.entries(groups).map(([key,label])=>{
+      if(!Array.isArray(lt?.[key]))return "";
+      const seen=new Set();
+      const links=lt[key].map(p=>{
+        const name=p?.provider_name?.trim();
+        if(!name||seen.has(p.provider_id??name))return "";
+        seen.add(p.provider_id??name);
+        const logo=/^\/[\w.-]+\.(jpg|png|webp)$/i.test(p.logo_path)
+          ? '<img loading="lazy" decoding="async" alt="" width="44" height="44" src="https://image.tmdb.org/t/p/w92'+p.logo_path+'">'
+          : "";
+        return '<a target="_blank" rel="noopener noreferrer" href="'+ehtml(url)+'" aria-label="'+label+' · '+ehtml(name)+' · Check availability">'+logo+'<span>'+ehtml(name)+'</span></a>';
+      }).join("");
+      return links?'<div class="provider-row"><h4>'+label+'</h4><div>'+links+'</div></div>':"";
+    }).join("");
+  }
   function filmExtrasUI(m){
     rememberFilm(m);
     const tools=document.createElement("div");
@@ -3218,9 +3235,13 @@
     }).catch(()=>{});
     if(m.tmdbId)api("/movie/"+m.tmdbId,{append_to_response:"watch/providers"}).then(data=>{
       const lt=data["watch/providers"]?.results?.LT;
-      if(!lt)return;
-      section.querySelector(".providers").innerHTML=Object.entries({flatrate:"Stream",free:"Free",ads:"With ads",rent:"Rent",buy:"Buy"}).map(([k,label])=>
-        lt[k]?.length?`<p><b>${label}</b> · ${ehtml(lt[k].map(p=>p.provider_name).join(", "))}</p>`:"").join("");
+      const panel=section.querySelector(".providers");
+      const link=/^https:\/\/www\.themoviedb\.org\/movie\//.test(lt?.link)?lt.link:url;
+      section.querySelector("a").href=link;
+      panel.addEventListener("error",event=>{
+        if(event.target.matches("img")) event.target.remove();
+      },true);
+      panel.innerHTML=providerRows(lt,link);
     }).catch(()=>{});
   }
 
@@ -4439,6 +4460,14 @@
     .collection-tools span[role=status]{margin-left:auto}
     .film-tools {margin:12px 0 20px}
     .more-films {padding:6px 0 28px;border-bottom:1px solid #ffffff1c;min-width:0}
+    .providers {margin-bottom:14px}
+    .provider-row {display:grid;grid-template-columns:74px minmax(0,1fr);gap:10px;padding:14px 0;border-bottom:1px solid #ffffff15}
+    .provider-row h4 {margin:0;color:#a6e2bf;font-size:14px;line-height:44px}
+    .provider-row>div {display:flex;flex-wrap:wrap;gap:14px 10px}
+    .more-films .provider-row a {display:flex;align-items:center;justify-content:center;flex-direction:column;gap:6px;min-height:44px;
+      width:72px;color:#e3e3e5;text-align:center;text-decoration:none;font-size:11px;line-height:1.3;overflow-wrap:anywhere}
+    .provider-row img {width:44px;height:44px;border-radius:10px;object-fit:cover;background:#202021;box-shadow:0 2px 6px #0005}
+    #details-content .provider-row a[target="_blank"]::after {display:none}
     .more-films a {color:#a6e2bf;font-weight:600}
     .more-films small {display:block;font-size:12px;margin:8px 0}
     #main #grid.shelves {display:block;min-width:0;overflow-x:hidden}
